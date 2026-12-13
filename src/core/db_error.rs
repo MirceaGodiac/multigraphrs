@@ -32,7 +32,8 @@ pub enum DbError {
 
     OutOfBoundIndexing {offset: u64, len: u64},
 
-    AllocatorError
+    AllocatorError,
+    CorruptOffset{offset: u64},
 }
 
 impl fmt::Display for DbError {
@@ -44,7 +45,8 @@ impl fmt::Display for DbError {
             Self::Poisoned => write!(f, "Database is poisoned due to a previous fatal I/O error"),
             Self::WalThreadDead => write!(f, "WAL thread is dead and cant write in log"),
             Self::OutOfBoundIndexing { offset, len } => write!(f, "Tried an out of bound indexing at offset: {offset} and of length: {len}"),
-            Self::AllocatorError => write!(f, "The free list inside the allocator is corrupted and couldnt find a chunk of free space")
+            Self::AllocatorError => write!(f, "The free list inside the allocator is corrupted and couldnt find a chunk of free space"),
+            Self::CorruptOffset { offset } => write!(f, "The offset: {offset} couldnt be transformed into usize!"),
         }
     }
 }
@@ -75,6 +77,8 @@ impl From<WalError> for DbError{
         Self::CorruptedWal(String::from("Error at reading"))
     }
 }
+
+
 
 impl From<SendError<FMRequest>> for DbError {
     fn from(_: SendError<FMRequest>) -> Self {
