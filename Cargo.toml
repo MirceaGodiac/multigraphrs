@@ -32,7 +32,6 @@ missing_panics_doc = "allow"
 missing_const_for_fn = "allow"
 
 unwrap_used = "deny"
-panic = "deny"
 panic_in_result_fn = "deny"
 indexing_slicing = "deny"
 string_slice = "deny"
