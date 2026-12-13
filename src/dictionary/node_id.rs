@@ -16,6 +16,7 @@ impl NodeId{
     /// # Arguments
     /// * `data_len` - The length of the node data in bytes.
     /// * `data_offset` - The offset in bytes where the node data is stored.
+    #[must_use]
     pub fn new(data_len: u64, data_offset: u64) -> Self{
         Self{ data_len, data_offset}
     }
@@ -24,12 +25,9 @@ impl NodeId{
     ///
     /// # Safety
     /// This method uses `unsafe` to cast the struct pointer to a byte slice pointer, which is valid because `NodeId` implements `Pod` and `Zeroable`.
+    #[must_use]
     pub fn convert_to_bytes(&self) -> &[u8]{
-        unsafe{
-            std::slice::from_raw_parts(
-                self as *const NodeId as *const u8, 
-                std::mem::size_of::<NodeId>())
-        }
+        bytemuck::bytes_of(self)
     }
 }
 

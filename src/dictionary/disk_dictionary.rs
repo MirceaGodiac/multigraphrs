@@ -2,7 +2,7 @@ use std::{hash::Hash, marker::PhantomData, path::Path};
 
 use ahash::AHashMap;
 
-use crate::{core::db_error::DbError, dictionary::dictionary_strategy::DictionaryStrategy, storage::disk_storage::{file_manager::FileManager, from_disk_bytes::{AsDiskBytes, FromDiskBytes}, wal::{FileId, WalManager, WalRecord, WalTransaction}}};
+use crate::{core::{db_error::DbError, id::{calculate_node_id_from_offset, calculate_offset_from_node_id}, number_conversion::offset_to_usize}, dictionary::dictionary_strategy::DictionaryStrategy, storage::disk_storage::{file_manager::FileManager, from_disk_bytes::{AsDiskBytes, FromDiskBytes}, wal::{FileId, WalManager, WalRecord, WalTransaction}}};
 
 use crate::dictionary::node_id::NodeId;
 
@@ -66,21 +66,6 @@ where
         dict
     }
 
-    /// Calculates the file byte offset for a given node ID.
-    ///
-    /// # Arguments
-    /// * `node_id` - The internal node ID to calculate the storage offset for.
-    fn calculate_offset_from_id(&self, node_id: u64) -> u64{
-        node_id * size_of::<NodeId>() as u64
-    }
-
-    /// Calculates the internal node ID from a file byte offset.
-    ///
-    /// # Arguments
-    /// * `offset` - The file byte offset to derive the node ID from.
-    fn calculate_id_from_offset(&self, offset: u64) -> u64{
-        offset / size_of::<NodeId>() as u64
-    }
 
     /// Populates the in-memory hash map by reading node IDs and data from the disk files.
     ///
@@ -99,7 +84,7 @@ where
             if node_id.data_len != u64::MAX {
                 let key = self.file_data.reading_bytes(node_id.data_offset, node_id.data_offset + node_id.data_len, |b: &[u8]| K::from_bytes(b))?;
 
-                self.hashing.insert(key, self.calculate_id_from_offset(offset));
+                self.hashing.insert(key, calculate_node_id_from_offset(offset));
                 
                 let current_eof = node_id.data_offset + node_id.data_len;
                 if current_eof > max_data_eof {
@@ -141,9 +126,9 @@ where
                         FileId::NodeValue => &mut self.file_data, 
                         _ => continue,
                     };
-                    let arena_start = *start_bytes as usize;
-                    let arena_end = arena_start + *len_bytes as usize;
-                    let bytes = &tx.arena_buf[arena_start .. arena_end];
+                    let arena_start = offset_to_usize(*start_bytes)?;
+                    let arena_end = arena_start + offset_to_usize(*len_bytes)?;
+                    let bytes = &tx.arena_buf.get(arena_start .. arena_end).expect("Slice out of bounds in arena_buf");
                     fm.writing_bytes_to_mmap(*offset, *offset + bytes.len() as u64, bytes)?;
                 }
                 WalRecord::Zero { file_id, offset, end } => {
@@ -154,7 +139,8 @@ where
                     };
                     fm.zeroing_mmap(*offset, *end)?;
                 }
-                WalRecord::IncreaseFileSize { file_id: _, size: _} => {                    // Already applied directly to satisfy length checks during buffer phase.
+                WalRecord::IncreaseFileSize { file_id: _, size: _} => {                    
+                    // Already applied directly to satisfy length checks during buffer phase.
                 }
             }
         }
@@ -185,7 +171,7 @@ where
     /// Returns a [`DbError`] if an underlying storage operation fails during insertion or write-ahead log commit.
     fn insert(&mut self, key: K, id: u64) -> Result<Option<u64>, DbError> {
 
-        let offset = self.calculate_offset_from_id(id);
+        let offset = calculate_offset_from_node_id(id);
         let data_offset = self.data_eof;
 
         let key_bytes = key.as_disk_bytes();
@@ -237,7 +223,7 @@ where
             None => return Ok(None),
         };
 
-        let offset = self.calculate_offset_from_id(id);
+        let offset = calculate_offset_from_node_id(id);
         let node_id = NodeId::new(u64::MAX, u64::MAX);
         let node_id_bytes = node_id.convert_to_bytes();
 
@@ -252,7 +238,7 @@ where
     }
 
     fn reverse_node_data(&self, id: u64) -> Result<Option<K>, Self::Error> {
-        let offset = self.calculate_offset_from_id(id);
+        let offset = calculate_offset_from_node_id(id);
 
         let node_id: NodeId = self.file_node_id.reading_bytes(offset, offset + std::mem::size_of::<NodeId>() as u64, |b: &[u8]| NodeId::from_bytes(b))?;
 
@@ -270,7 +256,7 @@ where
     fn bulk_insert(&mut self, nodes: &[(K, u64)]) -> Result<(), DbError> {
         let mut tx = WalTransaction::new();
         for (node_data, id) in nodes{
-            let offset = self.calculate_offset_from_id(*id);
+            let offset = calculate_offset_from_node_id(*id);
             let data_bytes = node_data.as_disk_bytes();
             
             let data_offset = self.data_eof;

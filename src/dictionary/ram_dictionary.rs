@@ -37,8 +37,9 @@ where
     /// * `key` - The node data to insert.
     /// * `node_id` - The internal ID to associate with the node data.
     fn insert ( &mut self, key: K, node_id: u64 ) -> Result<Option<u64>, Infallible>{
-        self.resize_reverse(node_id);
-        self.reverese_hashed_nodes[node_id as usize] = Some(key.clone());
+        self.resize_reverse(node_id as usize);
+        *self.reverese_hashed_nodes
+            .get_mut(node_id as usize).expect("Wrong id!") = Some(key.clone());
         Ok(self.hashed_nodes.insert( key, node_id))
     }
 
@@ -58,7 +59,7 @@ where
         let id = self.hashed_nodes.remove(key);
 
         if let Some(idx) = id{
-            self.reverese_hashed_nodes[idx as usize] = None;
+            *self.reverese_hashed_nodes.get_mut(idx as usize).expect("Wrong id") = None;
         }
 
         Ok(id)
@@ -68,7 +69,10 @@ where
         if id >= self.reverese_hashed_nodes.len() as u64{
             return Ok(None);
         }
-        Ok(self.reverese_hashed_nodes[id as usize].clone())
+        Ok(self.reverese_hashed_nodes
+            .get(id as usize)
+            .expect("Error in reverse hashed having a wrong id")
+            .clone())
     }
 
     fn bulk_insert(&mut self, nodes: &[(K, u64)]) -> Result<(), Infallible> {
@@ -93,6 +97,7 @@ where
     K: Clone + Eq + Hash + AsDiskBytes + FromDiskBytes
 {
     /// Creates a new, empty in-memory dictionary.
+    #[must_use]
     pub fn new() -> Self{
         Self { hashed_nodes: AHashMap::new(),
         reverese_hashed_nodes: Vec::new()}
@@ -102,14 +107,15 @@ where
     ///
     /// # Arguments
     /// * `n` - The initial capacity of the hash map, useful to avoid reallocations.
+    #[must_use]
     pub fn with_capacity(n: usize) -> Self{
         Self{ hashed_nodes: AHashMap::with_capacity(n),
         reverese_hashed_nodes: Vec::with_capacity(n)}
     }
 
-    fn resize_reverse(&mut self, node_id: u64){
-        if node_id >= self.reverese_hashed_nodes.len() as u64{
-            self.reverese_hashed_nodes.resize(node_id as usize + 1, None);
+    fn resize_reverse(&mut self, node_id: usize){
+        if node_id >= self.reverese_hashed_nodes.len(){
+            self.reverese_hashed_nodes.resize(node_id + 1, None);
         }
     }
     
