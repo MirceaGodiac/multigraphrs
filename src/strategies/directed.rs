@@ -122,7 +122,7 @@ where
         Ok(result)
     }
 
-    /// Removes a node and all connected edges. O(degree_in + degree_out).
+    /// Removes a node and all connected edges. `O(degree_in + degree_out)`.
     ///
     /// Uses the reverse adjacency list to efficiently find and remove all
     /// incoming edges without scanning the entire graph.

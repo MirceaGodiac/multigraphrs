@@ -12,7 +12,7 @@ impl<'a> ReverseAllocation<'a>{
     }
 }
 
-impl<'a> AllocationType for ReverseAllocation<'a>{
+impl AllocationType for ReverseAllocation<'_>{
     fn set_ith_header_list(&self, index: u64, offset: u64) {
         self.super_block.set_new_header_reverse_structure(index, offset);
     }

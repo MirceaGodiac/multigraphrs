@@ -6,7 +6,7 @@ pub enum AllocatorStrategy<'a> {
     Weight(WeightAllocation<'a>),
 }
 
-impl<'a> AllocationType for AllocatorStrategy<'a> {
+impl AllocationType for AllocatorStrategy<'_> {
     fn get_ith_header_list(&self, index: u64) -> u64 {
         match self {
             Self::Structure(a) => a.get_ith_header_list(index),

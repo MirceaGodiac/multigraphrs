@@ -12,7 +12,7 @@ impl<'a> WeightAllocation<'a>{
     }
 }
 
-impl<'a> AllocationType for WeightAllocation<'a>{
+impl AllocationType for WeightAllocation<'_>{
     fn bump_allocate(&self, size: u64) -> u64 {
         self.super_block.next_free_block_data(size)
     }

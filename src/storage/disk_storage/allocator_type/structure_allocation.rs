@@ -12,7 +12,7 @@ impl<'a> StructureAllocation<'a>{
     }
 }
 
-impl<'a> AllocationType for StructureAllocation<'a>{
+impl AllocationType for StructureAllocation<'_>{
     fn get_ith_header_list(&self, index: u64) -> u64 {
         self.super_block.get_ith_header_structure(index)
     }
