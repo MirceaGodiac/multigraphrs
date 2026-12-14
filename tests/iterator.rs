@@ -28,8 +28,8 @@ fn iter_directed_with_edges() {
     g.add_node("B".into()).unwrap();
     g.add_node("C".into()).unwrap();
 
-    g.add_edge("A".into(), "B".into()).unwrap();
-    g.add_edge("A".into(), "C".into()).unwrap();
+    g.add_edge(&"A".into(), &"B".into()).unwrap();
+    g.add_edge(&"A".into(), &"C".into()).unwrap();
 
     let mut found_a = false;
     let mut found_b = false;
@@ -67,7 +67,7 @@ fn iter_undirected_with_edges() {
     g.add_node(1).unwrap();
     g.add_node(2).unwrap();
 
-    g.add_edge(1, 2).unwrap();
+    g.add_edge(&1, &2).unwrap();
 
     for (node, edges) in g.iter() {
         match node {
@@ -92,7 +92,7 @@ fn iter_weighted_directed() {
     g.add_node("X".into()).unwrap();
     g.add_node("Y".into()).unwrap();
 
-    g.add_edge("X".into(), "Y".into(), 3.5).unwrap();
+    g.add_edge(&"X".into(), &"Y".into(), &3.5).unwrap();
 
     for (node, edges) in g.iter() {
         match node.as_str() {
@@ -117,7 +117,7 @@ fn iter_weighted_undirected() {
     g.add_node(10).unwrap();
     g.add_node(20).unwrap();
 
-    g.add_edge(10, 20, 500).unwrap();
+    g.add_edge(&10, &20, &500).unwrap();
 
     for (node, edges) in g.iter() {
         assert_eq!(edges.len(), 1);
@@ -139,9 +139,9 @@ fn iter_after_remove_node() {
     g.add_node("B".into()).unwrap();
     g.add_node("C".into()).unwrap();
 
-    g.add_edge("A".into(), "B".into()).unwrap();
-    g.add_edge("A".into(), "C".into()).unwrap();
-    g.add_edge("C".into(), "B".into()).unwrap();
+    g.add_edge(&"A".into(), &"B".into()).unwrap();
+    g.add_edge(&"A".into(), &"C".into()).unwrap();
+    g.add_edge(&"C".into(), &"B".into()).unwrap();
 
     g.remove_node(&"B".into()).unwrap();
 
@@ -190,9 +190,9 @@ fn iter_parallel_edges() {
     g.add_node(1).unwrap();
     g.add_node(2).unwrap();
 
-    g.add_edge(1, 2).unwrap();
-    g.add_edge(1, 2).unwrap();
-    g.add_edge(1, 2).unwrap();
+    g.add_edge(&1, &2).unwrap();
+    g.add_edge(&1, &2).unwrap();
+    g.add_edge(&1, &2).unwrap();
 
     for (node, edges) in g.iter() {
         match node {

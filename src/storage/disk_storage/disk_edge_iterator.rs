@@ -1,134 +1,237 @@
 use std::hash::Hash;
+use std::iter::FusedIterator;
+use std::sync::Arc;
 
-use crate::storage::disk_storage::from_disk_bytes::AsDiskBytes;
-use crate::storage::disk_storage::disk_edge::DiskEdge;
-use crate::storage::disk_storage::from_disk_bytes::FromDiskBytes;
-use crate::storage::disk_storage::disk_multigraph::DiskStorage;
+use memmap2::MmapMut;
+
 use crate::Edge;
+use crate::core::number_conversion::offset_to_usize;
+use crate::storage::disk_storage::disk_edge::DiskEdge;
+use crate::storage::disk_storage::disk_multigraph::DiskStorage;
+use crate::storage::disk_storage::from_disk_bytes::{AsDiskBytes, FromDiskBytes};
 
 /// Iterator over a node's forward edges on disk.
 ///
-/// Reads [`DiskEdge`] records sequentially from the structure memory map
-/// and reconstructs full `Edge<W>` values by fetching weight data from
-/// the data memory map.
-///
-/// Each call to [`next()`](Iterator::next) returns an **owned** `Edge<W>`
-/// (weight is deserialized via [`FromDiskBytes`]).
+/// Snapshots the `structure.bin` and `data.bin` mappings once on construction so
+/// iterating edges avoids per-element `ArcSwap` loads.
 #[derive(Clone, Debug)]
 pub struct DiskEdgeIterator<'a, K, W>
 where
-    W: Clone + std::cmp::PartialEq + FromDiskBytes + AsDiskBytes,
+    W: Clone + PartialEq + FromDiskBytes + AsDiskBytes,
     K: Clone + Hash + Eq + AsDiskBytes + FromDiskBytes,
 {
-    mmap_ref: &'a DiskStorage<K, W>,
+    structure_mmap: Arc<MmapMut>,
+    weight_mmap: Arc<MmapMut>,
     current_offset: u64,
     edges_left: u64,
+    _marker: std::marker::PhantomData<&'a (K, W)>,
 }
 
 impl<'a, K, W> DiskEdgeIterator<'a, K, W>
 where
-    W: Clone + std::cmp::PartialEq + FromDiskBytes + AsDiskBytes,
+    W: Clone + PartialEq + FromDiskBytes + AsDiskBytes,
     K: Clone + Eq + Hash + FromDiskBytes + AsDiskBytes,
 {
-    /// Creates a new `DiskEdgeIterator` starting at the given offset.
-    ///
-    /// # Arguments
-    /// * `mmap_ref` - Provides access to the memory-mapped files needed for reading structure and weight data.
-    /// * `offset` - Determines where in `structure.bin` the iteration should begin.
-    /// * `number_of_edges` - Specifies the exact number of edges to read before iteration stops.
-    pub fn new(mmap_ref: &'a DiskStorage<K, W>, offset: &u64, number_of_edges: &u64) -> DiskEdgeIterator<'a, K, W>{
-        DiskEdgeIterator{mmap_ref, current_offset: *offset, edges_left: *number_of_edges}
+    /// Creates a new `DiskEdgeIterator` starting at `offset` for `number_of_edges` entries.
+    #[must_use]
+    pub fn new(
+        mmap_ref: &'a DiskStorage<K, W>,
+        offset: &u64,
+        number_of_edges: &u64,
+    ) -> Self {
+        Self::from_mmaps(
+            mmap_ref.file_manager_edge_structure.mmap_snapshot(),
+            mmap_ref.file_manager_weight_data.mmap_snapshot(),
+            *offset,
+            *number_of_edges,
+        )
+    }
+
+    /// Creates a `DiskEdgeIterator` directly from pre-snapshotted memory maps.
+    #[must_use]
+    pub(crate) fn from_mmaps(
+        structure_mmap: Arc<MmapMut>,
+        weight_mmap: Arc<MmapMut>,
+        offset: u64,
+        number_of_edges: u64,
+    ) -> Self {
+        Self {
+            structure_mmap,
+            weight_mmap,
+            current_offset: offset,
+            edges_left: number_of_edges,
+            _marker: std::marker::PhantomData,
+        }
     }
 }
-impl<'a, K, W> Iterator for DiskEdgeIterator<'a, K, W>
+
+impl<K, W> Iterator for DiskEdgeIterator<'_, K, W>
 where
     W: Clone + PartialEq + FromDiskBytes + AsDiskBytes,
     K: Clone + Eq + Hash + FromDiskBytes + AsDiskBytes,
 {
-    type Item=Edge<W>;
+    type Item = Edge<W>;
 
-    /// Advances the iterator and returns the next `Edge<W>`. Returns `None` when all edges have been consumed.
-    ///
-    /// # Panics
-    /// Panics if the current offset exceeds the structure or data memory map bounds.
-    fn next(&mut self) -> Option<<Self as Iterator>::Item>{
-        if self.edges_left == 0{
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.edges_left == 0 {
             return None;
         }
-        let disk_edge: DiskEdge = match self.mmap_ref.file_manager_edge_structure.reading_bytes(self.current_offset, self.current_offset + size_of::<DiskEdge>() as u64, |b: &[u8]| *bytemuck::from_bytes(b)){
-            Ok(edge) => edge,
-            Err(_) => return None,
-        };
-        self.current_offset += size_of::<DiskEdge>() as u64;
-        
-        let weight: W = match self.mmap_ref.file_manager_weight_data.reading_bytes(disk_edge.weight_offset, disk_edge.weight_offset + disk_edge.weight_len, |b: &[u8]| FromDiskBytes::from_bytes(b)){
-            Ok(w) => w,
-            Err(_) => return None,
-        };
 
-        self.edges_left-=1;
+        let Some(start) = offset_to_usize(self.current_offset).ok() else {
+            self.edges_left = 0;
+            return None;
+        };
+        let Some(end) = start.checked_add(size_of::<DiskEdge>()) else {
+            self.edges_left = 0;
+            return None;
+        };
+        let Some(edge_bytes) = self.structure_mmap.get(start..end) else {
+            self.edges_left = 0;
+            return None;
+        };
+        let disk_edge = bytemuck::pod_read_unaligned::<DiskEdge>(edge_bytes);
+        self.current_offset = self
+            .current_offset
+            .saturating_add(size_of::<DiskEdge>() as u64);
 
+        let Some(w_start) = offset_to_usize(disk_edge.weight_offset).ok() else {
+            self.edges_left = 0;
+            return None;
+        };
+        let Some(w_len) = offset_to_usize(disk_edge.weight_len).ok() else {
+            self.edges_left = 0;
+            return None;
+        };
+        let Some(w_end) = w_start.checked_add(w_len) else {
+            self.edges_left = 0;
+            return None;
+        };
+        let Some(weight_bytes) = self.weight_mmap.get(w_start..w_end) else {
+            self.edges_left = 0;
+            return None;
+        };
+        let weight = W::from_bytes(weight_bytes);
+
+        self.edges_left -= 1;
         Some(Edge::new(disk_edge.node, &weight))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = usize::try_from(self.edges_left).unwrap_or(usize::MAX);
+        (len, Some(len))
     }
 }
 
+impl<K, W> ExactSizeIterator for DiskEdgeIterator<'_, K, W>
+where
+    W: Clone + PartialEq + FromDiskBytes + AsDiskBytes,
+    K: Clone + Eq + Hash + FromDiskBytes + AsDiskBytes,
+{
+}
+
+impl<K, W> FusedIterator for DiskEdgeIterator<'_, K, W>
+where
+    W: Clone + PartialEq + FromDiskBytes + AsDiskBytes,
+    K: Clone + Eq + Hash + FromDiskBytes + AsDiskBytes,
+{
+}
 
 /// Iterator over a node's reverse edge entries on disk.
 ///
-/// Reads `u64` node IDs sequentially from the reverse structure memory map.
-/// Each call to [`next()`](Iterator::next) returns an **owned** `u64`
-/// (`u64` is `Copy`).
+/// Snapshots `reverse_structure.bin` once on construction and reads `u64` node IDs.
 pub struct DiskReverseEdgeIterator<'a, K, W>
 where
-    W: Clone + std::cmp::PartialEq + FromDiskBytes + AsDiskBytes,
+    W: Clone + PartialEq + FromDiskBytes + AsDiskBytes,
     K: Clone + Eq + Hash + FromDiskBytes + AsDiskBytes,
 {
-    mmap_ref: &'a DiskStorage<K, W>,
+    reverse_mmap: Arc<MmapMut>,
     current_offset: u64,
     edges_left: u64,
+    _marker: std::marker::PhantomData<&'a (K, W)>,
 }
 
 impl<'a, K, W> DiskReverseEdgeIterator<'a, K, W>
 where
-    W: Clone + std::cmp::PartialEq + FromDiskBytes + AsDiskBytes,
+    W: Clone + PartialEq + FromDiskBytes + AsDiskBytes,
     K: Clone + Eq + Hash + FromDiskBytes + AsDiskBytes,
 {
-    /// Creates a new `DiskReverseEdgeIterator` starting at the given offset.
-    ///
-    /// # Arguments
-    /// * `mmap_ref` - Provides access to the memory-mapped files needed for reading reverse structure data.
-    /// * `offset` - Determines where in `reverse_structure.bin` the iteration should begin.
-    /// * `number_of_edges` - Specifies the exact number of reverse entries to read before iteration stops.
-    pub fn new(mmap_ref: &'a DiskStorage<K, W>, offset: &u64, number_of_edges: &u64) -> DiskReverseEdgeIterator<'a, K, W>{
-        DiskReverseEdgeIterator{mmap_ref, current_offset: *offset, edges_left: *number_of_edges}
+    /// Creates a new `DiskReverseEdgeIterator` starting at `offset` for `number_of_edges` entries.
+    #[must_use]
+    pub fn new(
+        mmap_ref: &'a DiskStorage<K, W>,
+        offset: &u64,
+        number_of_edges: &u64,
+    ) -> Self {
+        Self::from_mmap(
+            mmap_ref.file_manager_reverse_edge.mmap_snapshot(),
+            *offset,
+            *number_of_edges,
+        )
+    }
+
+    /// Creates a `DiskReverseEdgeIterator` directly from a pre-snapshotted memory map.
+    #[must_use]
+    pub(crate) fn from_mmap(
+        reverse_mmap: Arc<MmapMut>,
+        offset: u64,
+        number_of_edges: u64,
+    ) -> Self {
+        Self {
+            reverse_mmap,
+            current_offset: offset,
+            edges_left: number_of_edges,
+            _marker: std::marker::PhantomData,
+        }
     }
 }
-impl<'a, K, W> Iterator for DiskReverseEdgeIterator<'a, K, W>
+
+impl<K, W> Iterator for DiskReverseEdgeIterator<'_, K, W>
 where
     W: Clone + PartialEq + FromDiskBytes + AsDiskBytes,
     K: Clone + Eq + Hash + FromDiskBytes + AsDiskBytes,
 {
-    type Item=u64;
+    type Item = u64;
 
-    /// Advances the iterator and returns the next reverse edge node ID. Returns `None` when all entries have been consumed.
-    ///
-    /// # Panics
-    /// * Panics if the current offset exceeds the reverse structure memory map bounds.
-    /// * Panics (via `unwrap`) if the byte slice cannot be converted to a `[u8; 8]` array.
-    fn next(&mut self) -> Option<<Self as Iterator>::Item>{
-        if self.edges_left == 0{
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.edges_left == 0 {
             return None;
         }
 
-        let node: u64 = match self.mmap_ref.file_manager_reverse_edge.reading_bytes(self.current_offset, self.current_offset + size_of::<u64>() as u64, |b: &[u8]| u64::from_bytes(b)){
-            Ok(n) => n,
-            Err(_) => return None,
+        let Some(start) = offset_to_usize(self.current_offset).ok() else {
+            self.edges_left = 0;
+            return None;
         };
-        self.current_offset += size_of::<u64>() as u64;
-        
-        self.edges_left-=1;
+        let Some(end) = start.checked_add(size_of::<u64>()) else {
+            self.edges_left = 0;
+            return None;
+        };
+        let Some(node_bytes) = self.reverse_mmap.get(start..end) else {
+            self.edges_left = 0;
+            return None;
+        };
+        let node = u64::from_bytes(node_bytes);
+        self.current_offset = self.current_offset.saturating_add(size_of::<u64>() as u64);
+        self.edges_left -= 1;
 
         Some(node)
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = usize::try_from(self.edges_left).unwrap_or(usize::MAX);
+        (len, Some(len))
+    }
 }
 
+impl<K, W> ExactSizeIterator for DiskReverseEdgeIterator<'_, K, W>
+where
+    W: Clone + PartialEq + FromDiskBytes + AsDiskBytes,
+    K: Clone + Eq + Hash + FromDiskBytes + AsDiskBytes,
+{
+}
+
+impl<K, W> FusedIterator for DiskReverseEdgeIterator<'_, K, W>
+where
+    W: Clone + PartialEq + FromDiskBytes + AsDiskBytes,
+    K: Clone + Eq + Hash + FromDiskBytes + AsDiskBytes,
+{
+}

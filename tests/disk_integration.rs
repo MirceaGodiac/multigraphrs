@@ -62,7 +62,7 @@ fn test_end_to_end_directed_user_workflow() {
 
     // 3. Add edges creating a star topology (1 connects to 2..10)
     for target in 2..=10 {
-        temp.graph.add_edge(1, target).unwrap();
+        temp.graph.add_edge(&1, &target).unwrap();
     }
 
     // Node 1 should have degree 9 (outgoing)
@@ -74,7 +74,7 @@ fn test_end_to_end_directed_user_workflow() {
     // Let's add 50 more nodes and edges from node 1 to them.
     for i in 11..=60 {
         temp.graph.add_node(i).unwrap();
-        temp.graph.add_edge(1, i).unwrap();
+        temp.graph.add_edge(&1, &i).unwrap();
     }
 
     assert_eq!(temp.graph.degree(&1).unwrap(), 59);
@@ -85,7 +85,7 @@ fn test_end_to_end_directed_user_workflow() {
     temp.graph.add_node(100).unwrap();
     for i in 201..=350 {
         temp.graph.add_node(i).unwrap();
-        temp.graph.add_edge(i, 100).unwrap(); // Incoming to 100
+        temp.graph.add_edge(&i, &100).unwrap(); // Incoming to 100
     }
 
     // Verify reverse edge iterators are working on the disk backend
@@ -107,7 +107,7 @@ fn test_end_to_end_directed_user_workflow() {
     assert_eq!(temp.graph.degree(&1).unwrap(), 59);
     
     // Remove edge to 10
-    temp.graph.remove_edge(1, 10).unwrap();
+    temp.graph.remove_edge(&1, &10).unwrap();
     assert_eq!(temp.graph.degree(&1).unwrap(), 58);
     
     // Verify edge is gone
@@ -124,7 +124,7 @@ fn test_end_to_end_directed_user_workflow() {
     for i in 1..=5 {
         for j in 1..=5 {
             if i != j {
-                let _ = temp.graph.add_edge(i, j); // Ignore duplicates/errors
+                let _ = temp.graph.add_edge(&i, &j); // Ignore duplicates/errors
             }
         }
     }
@@ -149,7 +149,7 @@ fn test_end_to_end_undirected_user_workflow() {
     temp.graph.add_node(3).unwrap();
     
     // Undirected edge 1 <-> 2
-    temp.graph.add_edge(1, 2).unwrap();
+    temp.graph.add_edge(&1, &2).unwrap();
     
     assert_eq!(temp.graph.degree(&1).unwrap(), 1);
     assert_eq!(temp.graph.degree(&2).unwrap(), 1);
@@ -158,13 +158,13 @@ fn test_end_to_end_undirected_user_workflow() {
     let total_nodes = 100;
     for i in 4..=total_nodes {
         temp.graph.add_node(i).unwrap();
-        temp.graph.add_edge(1, i).unwrap();
+        temp.graph.add_edge(&1, &i).unwrap();
     }
     
     assert_eq!(temp.graph.degree(&1).unwrap(), 98); // 2..100 = 98 edges
     
     // Removing an edge in undirected cleans both ways
-    temp.graph.remove_edge(1, 50).unwrap();
+    temp.graph.remove_edge(&1, &50).unwrap();
     assert_eq!(temp.graph.degree(&1).unwrap(), 97);
     assert_eq!(temp.graph.degree(&50).unwrap(), 0);
     
@@ -182,13 +182,13 @@ fn test_end_to_end_weighted_directed_user_workflow() {
     temp.graph.add_node(2).unwrap();
     
     // Edge with weight
-    temp.graph.add_edge(1, 2, 42.5).unwrap();
-    temp.graph.add_edge(1, 2, 99.9).unwrap(); // parallel edge with different weight
+    temp.graph.add_edge(&1, &2, &42.5).unwrap();
+    temp.graph.add_edge(&1, &2, &99.9).unwrap(); // parallel edge with different weight
     
     assert_eq!(temp.graph.degree(&1).unwrap(), 2);
     
     // Removing specific weighted edge
-    temp.graph.remove_edge(1, 2, 42.5).unwrap();
+    temp.graph.remove_edge(&1, &2, &42.5).unwrap();
     assert_eq!(temp.graph.degree(&1).unwrap(), 1);
     
     // Get the remaining edge and verify weight
@@ -209,7 +209,7 @@ fn test_end_to_end_directed_edge_removal_and_reverse_edges() {
     
     // Node 1 receives incoming edges from nodes 2 to 150
     for src in 2..=150 {
-        temp.graph.add_edge(src, 1).unwrap();
+        temp.graph.add_edge(&src, &1).unwrap();
     }
     
     assert_eq!(temp.graph.node_count(), 200);
@@ -220,7 +220,7 @@ fn test_end_to_end_directed_edge_removal_and_reverse_edges() {
     
     // Node 1 points to nodes 151 to 200
     for target in 151..=200 {
-        temp.graph.add_edge(1, target).unwrap();
+        temp.graph.add_edge(&1, &target).unwrap();
     }
     
     assert_eq!(temp.graph.degree(&1).unwrap(), 50);
@@ -255,16 +255,16 @@ fn test_end_to_end_weighted_undirected_user_workflow() {
     temp.graph.add_node(3).unwrap();
 
     // Weighted undirected edge 1 <-> 2
-    temp.graph.add_edge(1, 2, 3.5).unwrap();
+    temp.graph.add_edge(&1, &2, &3.5).unwrap();
     assert_eq!(temp.graph.degree(&1).unwrap(), 1);
     assert_eq!(temp.graph.degree(&2).unwrap(), 1);
 
     // Weighted undirected edge 1 <-> 3
-    temp.graph.add_edge(1, 3, 2.71).unwrap();
+    temp.graph.add_edge(&1, &3, &2.71).unwrap();
     assert_eq!(temp.graph.degree(&1).unwrap(), 2);
 
     // Remove specific weighted edge
-    temp.graph.remove_edge(1, 2, 3.5).unwrap();
+    temp.graph.remove_edge(&1, &2, &3.5).unwrap();
     assert_eq!(temp.graph.degree(&1).unwrap(), 1);
     assert_eq!(temp.graph.degree(&2).unwrap(), 0);
 
@@ -277,7 +277,7 @@ fn test_end_to_end_weighted_undirected_user_workflow() {
     // Force reallocation by adding many edges
     for i in 4..=60 {
         temp.graph.add_node(i).unwrap();
-        temp.graph.add_edge(1, i, i as f64).unwrap();
+        temp.graph.add_edge(&1, &i, &(i as f64)).unwrap();
     }
     // degree = 1 (edge to 3) + 57 (edges to 4..=60) = 58
     assert_eq!(temp.graph.degree(&1).unwrap(), 58);
@@ -296,15 +296,15 @@ fn test_weighted_undirected_disk_parallel_edges() {
     temp.graph.add_node(2).unwrap();
 
     // Add 3 parallel edges with different weights
-    temp.graph.add_edge(1, 2, 1.0).unwrap();
-    temp.graph.add_edge(1, 2, 2.0).unwrap();
-    temp.graph.add_edge(1, 2, 3.0).unwrap();
+    temp.graph.add_edge(&1, &2, &1.0).unwrap();
+    temp.graph.add_edge(&1, &2, &2.0).unwrap();
+    temp.graph.add_edge(&1, &2, &3.0).unwrap();
 
     assert_eq!(temp.graph.degree(&1).unwrap(), 3);
     assert_eq!(temp.graph.degree(&2).unwrap(), 3);
 
     // Remove the edge with weight 2.0
-    temp.graph.remove_edge(1, 2, 2.0).unwrap();
+    temp.graph.remove_edge(&1, &2, &2.0).unwrap();
     assert_eq!(temp.graph.degree(&1).unwrap(), 2);
     assert_eq!(temp.graph.degree(&2).unwrap(), 2);
 
@@ -325,8 +325,8 @@ fn test_disk_directed_node_id_reuse() {
     temp.graph.add_node(2).unwrap();
     temp.graph.add_node(3).unwrap();
 
-    temp.graph.add_edge(1, 2).unwrap();
-    temp.graph.add_edge(1, 3).unwrap();
+    temp.graph.add_edge(&1, &2).unwrap();
+    temp.graph.add_edge(&1, &3).unwrap();
 
     // Remove node 2, freeing its slot
     temp.graph.remove_node(&2).unwrap();
@@ -336,7 +336,7 @@ fn test_disk_directed_node_id_reuse() {
     assert_eq!(temp.graph.node_count(), 3);
 
     // Edge to old node 2 should be gone, add edge to new node 4
-    temp.graph.add_edge(1, 4).unwrap();
+    temp.graph.add_edge(&1, &4).unwrap();
     assert!(temp.graph.contains_edge(&1, &4).unwrap());
     assert!(!temp.graph.contains_node(&2).unwrap());
     // degree of 1: edge to 3 (survived) + edge to 4 (new) = 2
@@ -352,7 +352,7 @@ fn test_disk_directed_multiple_reuse_cycles() {
         temp.graph.add_node(i).unwrap();
     }
     for i in 0..9 {
-        temp.graph.add_edge(i, i + 1).unwrap();
+        temp.graph.add_edge(&i, &(i + 1)).unwrap();
     }
     assert_eq!(temp.graph.edge_count(), 9);
 
@@ -369,12 +369,12 @@ fn test_disk_directed_multiple_reuse_cycles() {
     assert_eq!(temp.graph.node_count(), 10);
 
     // Build new edges with reused nodes
-    temp.graph.add_edge(2, 100).unwrap();
-    temp.graph.add_edge(100, 4).unwrap();
-    temp.graph.add_edge(4, 200).unwrap();
-    temp.graph.add_edge(200, 6).unwrap();
-    temp.graph.add_edge(6, 300).unwrap();
-    temp.graph.add_edge(300, 8).unwrap();
+    temp.graph.add_edge(&2, &100).unwrap();
+    temp.graph.add_edge(&100, &4).unwrap();
+    temp.graph.add_edge(&4, &200).unwrap();
+    temp.graph.add_edge(&200, &6).unwrap();
+    temp.graph.add_edge(&6, &300).unwrap();
+    temp.graph.add_edge(&300, &8).unwrap();
 
     // Verify new edges work
     assert!(temp.graph.contains_edge(&2, &100).unwrap());
@@ -396,7 +396,7 @@ fn test_disk_remove_all_nodes_then_rebuild() {
         temp.graph.add_node(i).unwrap();
     }
     for i in 0..4 {
-        temp.graph.add_edge(i, i + 1).unwrap();
+        temp.graph.add_edge(&i, &(i + 1)).unwrap();
     }
 
     // Remove everything
@@ -411,7 +411,7 @@ fn test_disk_remove_all_nodes_then_rebuild() {
         temp.graph.add_node(i).unwrap();
     }
     for i in 100..104 {
-        temp.graph.add_edge(i, i + 1).unwrap();
+        temp.graph.add_edge(&i, &(i + 1)).unwrap();
     }
 
     assert_eq!(temp.graph.node_count(), 5);
@@ -428,8 +428,8 @@ fn test_disk_undirected_node_id_reuse() {
     temp.graph.add_node(2).unwrap();
     temp.graph.add_node(3).unwrap();
 
-    temp.graph.add_edge(1, 2).unwrap();
-    temp.graph.add_edge(2, 3).unwrap();
+    temp.graph.add_edge(&1, &2).unwrap();
+    temp.graph.add_edge(&2, &3).unwrap();
 
     // Remove node 2
     temp.graph.remove_node(&2).unwrap();
@@ -438,7 +438,7 @@ fn test_disk_undirected_node_id_reuse() {
 
     // Add node 4 (reuses slot)
     temp.graph.add_node(4).unwrap();
-    temp.graph.add_edge(1, 4).unwrap();
+    temp.graph.add_edge(&1, &4).unwrap();
 
     assert_eq!(temp.graph.degree(&1).unwrap(), 1);
     assert_eq!(temp.graph.degree(&4).unwrap(), 1);
@@ -456,7 +456,7 @@ fn test_allocator_large_block_split_edge_case() {
     // Node 1 resizes from 128 -> 256 -> 512 -> 1024
     for i in 100..122 {
         temp.graph.add_node(i).unwrap();
-        temp.graph.add_edge(1, i).unwrap();
+        temp.graph.add_edge(&1, &i).unwrap();
     }
 
     // Node 1 is removed. Its 1024-byte block goes to bucket 3.
@@ -464,12 +464,12 @@ fn test_allocator_large_block_split_edge_case() {
 
     // Now adding new nodes and edges, which requires 128-byte blocks.
     temp.graph.add_node(3).unwrap();
-    temp.graph.add_edge(2, 3).unwrap();
+    temp.graph.add_edge(&2, &3).unwrap();
     
     // Add more to trigger subsequent splits or allocations
     for i in 200..230 {
         temp.graph.add_node(i).unwrap();
-        temp.graph.add_edge(2, i).unwrap();
+        temp.graph.add_edge(&2, &i).unwrap();
     }
 
     assert_eq!(temp.graph.degree(&2).unwrap(), 31);

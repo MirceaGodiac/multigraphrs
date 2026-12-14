@@ -16,7 +16,7 @@ fn main() {
     println!("Adding 10,000,000 edges...");
     let start_edges = Instant::now();
     for i in 0..(node_count - 1) {
-        graph.add_edge(i.to_string(), (i + 1).to_string()).unwrap();
+        graph.add_edge(&i.to_string(), &(i + 1).to_string()).unwrap();
     }
     println!("Time to add edges: {:?}", start_edges.elapsed());
 

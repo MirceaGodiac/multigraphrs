@@ -260,4 +260,148 @@ where
     fn reverse_hashing_get_node_data(&self, id: u64) -> Result<Option<K>, Self::Error>;
 
     fn hashed_nodes_bulk_insert(&mut self, nodes: &[(K, u64)]) -> Result<(), Self::Error>;
+
+    // --- Atomic Composite Operations (1 WAL Transaction on DiskStorage) ---
+
+    /// Atomically adds a directed edge (`source -> edge.target`) and its reverse index (`edge.target <- source`).
+    fn add_directed_edge(&mut self, source: &u64, edge: &Edge<W>) -> Result<(), Self::Error> {
+        self.add_edge_to_node(source, edge)?;
+        self.add_reverse_edge(&edge.get_target(), source)?;
+        Ok(())
+    }
+
+    /// Atomically bulk-adds directed edges and updates reverse indices.
+    fn bulk_add_directed_edges(&mut self, edges: &[(u64, u64, W)]) -> Result<(), Self::Error> {
+        let mut forward = Vec::with_capacity(edges.len());
+        for (source, target, weight) in edges {
+            forward.push((*source, Edge::new(*target, weight)));
+        }
+        self.bulk_add_edge_to_node(&forward)?;
+        self.bulk_add_reverse_edge(edges)?;
+        Ok(())
+    }
+
+    /// Atomically removes a directed edge matching `func` and its corresponding reverse entry.
+    fn remove_directed_edge_by_property<F>(
+        &mut self,
+        source: &u64,
+        edge: &Edge<W>,
+        func: F,
+    ) -> Result<Edge<W>, Self::Error>
+    where
+        F: Fn(&Edge<W>, &Edge<W>) -> bool,
+    {
+        let removed = self.remove_edge_by_property(source, edge, func)?;
+        self.remove_reverse_edge(&removed.get_target(), source)?;
+        Ok(removed)
+    }
+
+    /// Atomically bulk-removes directed edges and their reverse entries.
+    fn bulk_remove_directed_edges(&mut self, edges: &[(u64, u64, W)]) -> Result<(), Self::Error> {
+        let mut removed_reverse = Vec::with_capacity(edges.len());
+        for (source, target, weight) in edges {
+            if self.remove_edge(source, &Edge::new(*target, weight)).is_ok() {
+                removed_reverse.push((*target, *source));
+            }
+        }
+        self.bulk_remove_reverse_edge(&removed_reverse)?;
+        Ok(())
+    }
+
+    /// Atomically adds both halves of an undirected edge (`source -> target` and `target -> source`).
+    fn add_undirected_edge(
+        &mut self,
+        source: &u64,
+        target: &u64,
+        weight: &W,
+    ) -> Result<(), Self::Error> {
+        let edge = Edge::new(*target, weight);
+        let reverse_edge = Edge::new(*source, weight);
+        self.add_edge_to_node(source, &edge)?;
+        self.add_edge_to_node(target, &reverse_edge)?;
+        Ok(())
+    }
+
+    /// Atomically removes both halves of an undirected edge matching `func`.
+    fn remove_undirected_edge_by_property<F>(
+        &mut self,
+        source: &u64,
+        target: &u64,
+        weight: &W,
+        func: F,
+    ) -> Result<Edge<W>, Self::Error>
+    where
+        F: Fn(&Edge<W>, &Edge<W>) -> bool,
+    {
+        let edge = Edge::new(*target, weight);
+        let reverse_edge = Edge::new(*source, weight);
+        self.remove_edge_by_property(target, &reverse_edge, &func)?;
+        self.remove_edge_by_property(source, &edge, &func)
+    }
+
+    /// Atomically removes `node_id` and cleans up all incoming/outgoing incident edges.
+    fn remove_node_atomic(&mut self, node_id: &u64, is_directed: bool) -> Result<(), Self::Error> {
+        if is_directed {
+            let incoming = self.get_reverse_edges(node_id)?;
+            for source in incoming {
+                if source != *node_id {
+                    self.remove_edge_by_target(&source, node_id)?;
+                }
+            }
+            self.clear_reverse_edges(node_id)?;
+        }
+
+        let outgoing: Vec<Edge<W>> = self.get_edges(node_id).collect();
+        for edge in outgoing {
+            let target = edge.get_target();
+            if target != *node_id {
+                if is_directed {
+                    self.remove_reverse_edge(&target, node_id)?;
+                } else {
+                    self.remove_edge_by_target(&target, node_id)?;
+                }
+            }
+        }
+        self.clear_node_edges(node_id)?;
+        self.free_node_id(node_id)?;
+        Ok(())
+    }
+
+    /// Atomically allocates a node slot and inserts its dictionary mapping `key -> node_id`.
+    ///
+    /// # Errors
+    /// Returns a [`Self::Error`] on backend failure.
+    fn add_node_with_key(&mut self, key: K) -> Result<u64, Self::Error> {
+        let node_id = self.add_node()?;
+        self.hashed_nodes_insert(key, node_id)?;
+        Ok(node_id)
+    }
+
+    /// Atomically allocates node slots for `keys` and inserts all dictionary mappings.
+    ///
+    /// # Errors
+    /// Returns a [`Self::Error`] on backend failure.
+    fn bulk_add_nodes_with_keys(&mut self, keys: &[K]) -> Result<(), Self::Error> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let ids = self.bulk_add_node(&(keys.len() as u64))?;
+        let pairs: Vec<(K, u64)> = keys.iter().cloned().zip(ids).collect();
+        self.hashed_nodes_bulk_insert(&pairs)?;
+        Ok(())
+    }
+
+    /// Atomically removes the dictionary entry for `key`, all incident edges, and the node slot.
+    ///
+    /// Returns `Ok(false)` without mutating the graph if `key` does not exist.
+    ///
+    /// # Errors
+    /// Returns a [`Self::Error`] on backend failure.
+    fn remove_node_with_key(&mut self, key: &K, is_directed: bool) -> Result<bool, Self::Error> {
+        let Some(node_id) = self.hashed_nodes_remove(key)? else {
+            return Ok(false);
+        };
+        self.remove_node_atomic(&node_id, is_directed)?;
+        Ok(true)
+    }
 }

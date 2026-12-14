@@ -14,12 +14,12 @@
 //! graph.add_node("Berlin".to_string()).unwrap();
 //! graph.add_node("Paris".to_string()).unwrap();
 //!
-//! let edge = graph.add_edge("Berlin".to_string(), "Paris".to_string()).unwrap();
+//! let edge = graph.add_edge(&"Berlin".to_string(), &"Paris".to_string()).unwrap();
 //! assert_eq!(edge.get_target(), &"Paris".to_string());
 //! assert_eq!(*edge.get_weight(), 1);
 //!
 //! // Multigraph: parallel edges between the same pair are allowed
-//! graph.add_edge("Berlin".to_string(), "Paris".to_string()).unwrap();
+//! graph.add_edge(&"Berlin".to_string(), &"Paris".to_string()).unwrap();
 //! assert_eq!(graph.degree(&"Berlin".to_string()), Ok(2));
 //! ```
 //!
@@ -51,7 +51,7 @@ use crate::storage::disk_storage::from_disk_bytes::FromDiskBytes;
 use crate::storage::disk_storage::from_disk_bytes::AsDiskBytes;
 use core::edge::Edge;
 
-pub use storage::disk_storage::disk_multigraph::DiskStorage;
+pub use storage::disk_storage::disk_multigraph::{DiskReadView, DiskStorage};
 use storage::adjacency_list::RamStorage;
 use storage::storage_backend::StorageBackend;
 
@@ -132,28 +132,17 @@ where
         if self.adjacency_list.hashed_nodes_contains_key(&source)? {
             return Err(GraphError::NodeAlreadyExists);
         }
-        let node_id = self.adjacency_list.add_node()?;
+        self.adjacency_list.add_node_with_key(source.clone())?;
         self.node_count += 1;
-        
-        self.adjacency_list.hashed_nodes_insert(source.clone(), node_id)?;
         Ok(source)
-
     }
 
     fn process_batch (&mut self, nodes: &mut Vec<K>) -> Result<(), GraphError> {
         if nodes.is_empty() {
             return Ok(());
         }
-        let adjacency_list = &mut self.adjacency_list;
-        let nodes_id = adjacency_list.bulk_add_node(&(nodes.len() as u64))?;
-
+        self.adjacency_list.bulk_add_nodes_with_keys(nodes)?;
         self.node_count += nodes.len();
-
-        let mut data_id: Vec<(K, u64)> = Vec::with_capacity(nodes.len());
-        for (data, id) in nodes.iter().zip(nodes_id.iter()){
-            data_id.push((data.clone(), *id));
-        }
-        self.adjacency_list.hashed_nodes_bulk_insert(&data_id)?;
         nodes.clear();
         Ok(())
     }
@@ -208,9 +197,9 @@ where
     /// Panics if the internal reverse-lookup vector is out of sync with the
     /// hash map — this indicates a bug in the library, not user error.
     pub fn remove_node(&mut self, source: &K) -> Result<(), GraphError> {
-        let Some(index) = self.adjacency_list.hashed_nodes_remove(source)? else {return Err(GraphError::NodeNotFound);};
-
-        S::remove_node(&mut self.adjacency_list, index)?;
+        if !S::remove_node_by_key(&mut self.adjacency_list, source)? {
+            return Err(GraphError::NodeNotFound);
+        }
         self.node_count -= 1;
 
         Ok(())
@@ -277,6 +266,7 @@ where
     ///
     /// # Panics
     /// Panics if the internal reverse-lookup vector is inconsistent (library bug).
+    #[must_use]
     pub fn iter(&self) -> multigraph_iterator::NodeIter<'_, K, W, S, B> {
         multigraph_iterator::NodeIter { graph: self, index: 0, number_of_nodes: self.node_count() as u64}
     }
@@ -285,12 +275,42 @@ where
     ///
     /// Returns `false` (rather than an error) if either node does not exist.
     pub fn contains_edge(&self, source: &K, target: &K) -> Result<bool, GraphError>{
-
-        let (source_hashed, target_hashed) = self.get_source_target_hashed(source, target)?;
+        let Ok((source_hashed, target_hashed)) = self.get_source_target_hashed(source, target) else {
+            return Ok(false);
+        };
 
         Ok(self.adjacency_list.contains_edge(&source_hashed, &target_hashed).is_ok())
     }
 
+}
+
+impl<'a, K, W, S, B> IntoIterator for &'a MultiGraph<K, W, S, B>
+where
+    K: Eq + Hash + Clone + AsDiskBytes + FromDiskBytes,
+    W: Clone + std::cmp::PartialEq + AsDiskBytes + FromDiskBytes,
+    S: DirectionStrategy<K, W>,
+    B: StorageBackend<K, W>,
+    GraphError: From<B::Error>,
+{
+    type Item = (K, Vec<EdgeView<K, W>>);
+    type IntoIter = multigraph_iterator::NodeIter<'a, K, W, S, B>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<K, W, S> DiskMultiGraph<K, W, S>
+where
+    K: Eq + Hash + Clone + AsDiskBytes + FromDiskBytes,
+    W: Clone + std::cmp::PartialEq + AsDiskBytes + FromDiskBytes,
+    S: DirectionStrategy<K, W>,
+{
+    /// Returns a lock-free, `Send + Sync` read view for concurrent multi-thread queries.
+    #[must_use]
+    pub fn read_view(&self) -> DiskReadView<'_, K, W> {
+        self.adjacency_list.read_view()
+    }
 }
 
 // --- Strategy-Specific Implementations ---
@@ -485,6 +505,32 @@ where
         let edge = WeightedDirected::remove_edge(&mut self.adjacency_list, source_hashed, target_hashed, weight)?;
 
         Ok(EdgeView::new(target, &edge.get_weight()))
+    }
+
+    /// Removes multiple weighted, directed edges in bulk, skipping any whose
+    /// source or target node does not exist.
+    pub fn bulk_remove_edge(&mut self, edges: &[(K, K, W)]) -> Result<(), GraphError> {
+        let mut hashed_edges: Vec<(u64, u64, W)> = Vec::with_capacity(MAX_CAPACITY_BULK);
+
+        for (source, target, weight) in edges {
+            if hashed_edges.len() >= MAX_CAPACITY_BULK {
+                WeightedDirected::bulk_remove_edge(&mut self.adjacency_list, &hashed_edges)?;
+                hashed_edges.clear();
+            }
+
+            let Ok((source_hashed, target_hashed)) = self.get_source_target_hashed(source, target)
+            else {
+                continue;
+            };
+
+            hashed_edges.push((source_hashed, target_hashed, weight.clone()));
+        }
+
+        if !hashed_edges.is_empty() {
+            WeightedDirected::bulk_remove_edge(&mut self.adjacency_list, &hashed_edges)?;
+        }
+
+        Ok(())
     }
 }
 

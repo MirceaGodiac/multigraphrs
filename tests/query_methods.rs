@@ -64,7 +64,7 @@ fn edge_count_directed() {
     let mut g = RamMultiGraph::<u32, u32, Directed>::new();
     g.add_node(1).unwrap();
     g.add_node(2).unwrap();
-    g.add_edge(1, 2).unwrap();
+    g.add_edge(&1, &2).unwrap();
     assert_eq!(g.edge_count(), 1);
 }
 
@@ -73,7 +73,7 @@ fn edge_count_undirected() {
     let mut g = RamMultiGraph::<u32, u32, Undirected>::new();
     g.add_node(1).unwrap();
     g.add_node(2).unwrap();
-    g.add_edge(1, 2).unwrap();
+    g.add_edge(&1, &2).unwrap();
     // Undirected stores 2 internal edges
     assert_eq!(g.edge_count(), 2);
 }
@@ -83,10 +83,10 @@ fn edge_count_after_remove_edge() {
     let mut g = RamMultiGraph::<u32, u32, Directed>::new();
     g.add_node(1).unwrap();
     g.add_node(2).unwrap();
-    g.add_edge(1, 2).unwrap();
-    g.add_edge(1, 2).unwrap();
+    g.add_edge(&1, &2).unwrap();
+    g.add_edge(&1, &2).unwrap();
     assert_eq!(g.edge_count(), 2);
-    g.remove_edge(1, 2).unwrap();
+    g.remove_edge(&1, &2).unwrap();
     assert_eq!(g.edge_count(), 1);
 }
 
@@ -96,7 +96,7 @@ fn edge_count_after_failed_remove_edge() {
     g.add_node(1).unwrap();
     g.add_node(2).unwrap();
     assert_eq!(g.edge_count(), 0);
-    let _ = g.remove_edge(1, 2); // fails — no edge
+    let _ = g.remove_edge(&1, &2); // fails — no edge
     assert_eq!(g.edge_count(), 0); // count stays 0, not underflow
 }
 
@@ -106,9 +106,9 @@ fn edge_count_after_remove_node() {
     g.add_node(1).unwrap();
     g.add_node(2).unwrap();
     g.add_node(3).unwrap();
-    g.add_edge(1, 2).unwrap();
-    g.add_edge(1, 3).unwrap();
-    g.add_edge(3, 2).unwrap();
+    g.add_edge(&1, &2).unwrap();
+    g.add_edge(&1, &3).unwrap();
+    g.add_edge(&3, &2).unwrap();
     assert_eq!(g.edge_count(), 3);
 
     g.remove_node(&2).unwrap();
@@ -121,7 +121,7 @@ fn edge_count_weighted() {
     let mut g = RamMultiGraph::<u32, f64, Weighted>::new();
     g.add_node(1).unwrap();
     g.add_node(2).unwrap();
-    g.add_edge(1, 2, 3.5).unwrap();
+    g.add_edge(&1, &2, &3.5).unwrap();
     assert_eq!(g.edge_count(), 2); // bidirectional
 }
 
@@ -130,7 +130,7 @@ fn edge_count_weighted_directed() {
     let mut g = RamMultiGraph::<u32, f64, WeightedDirected>::new();
     g.add_node(1).unwrap();
     g.add_node(2).unwrap();
-    g.add_edge(1, 2, 3.5).unwrap();
+    g.add_edge(&1, &2, &3.5).unwrap();
     assert_eq!(g.edge_count(), 1);
 }
 
@@ -141,7 +141,7 @@ fn contains_edge_exists() {
     let mut g = RamMultiGraph::<u32, u32, Directed>::new();
     g.add_node(1).unwrap();
     g.add_node(2).unwrap();
-    g.add_edge(1, 2).unwrap();
+    g.add_edge(&1, &2).unwrap();
     assert!(g.contains_edge(&1, &2).unwrap());
 }
 
@@ -158,7 +158,7 @@ fn contains_edge_directed_one_way() {
     let mut g = RamMultiGraph::<u32, u32, Directed>::new();
     g.add_node(1).unwrap();
     g.add_node(2).unwrap();
-    g.add_edge(1, 2).unwrap();
+    g.add_edge(&1, &2).unwrap();
     assert!(g.contains_edge(&1, &2).unwrap());
     assert!(!g.contains_edge(&2, &1).unwrap());
 }
@@ -168,7 +168,7 @@ fn contains_edge_undirected_both_ways() {
     let mut g = RamMultiGraph::<u32, u32, Undirected>::new();
     g.add_node(1).unwrap();
     g.add_node(2).unwrap();
-    g.add_edge(1, 2).unwrap();
+    g.add_edge(&1, &2).unwrap();
     assert!(g.contains_edge(&1, &2).unwrap());
     assert!(g.contains_edge(&2, &1).unwrap());
 }
@@ -192,8 +192,8 @@ fn contains_edge_after_remove() {
     let mut g = RamMultiGraph::<u32, u32, Directed>::new();
     g.add_node(1).unwrap();
     g.add_node(2).unwrap();
-    g.add_edge(1, 2).unwrap();
+    g.add_edge(&1, &2).unwrap();
     assert!(g.contains_edge(&1, &2).unwrap());
-    g.remove_edge(1, 2).unwrap();
+    g.remove_edge(&1, &2).unwrap();
     assert!(!g.contains_edge(&1, &2).unwrap());
 }

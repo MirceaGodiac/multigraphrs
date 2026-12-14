@@ -77,4 +77,22 @@ where
     /// Returns a [`GraphError`] if the node removal or associated edge cleanup fails in the storage backend.
     fn remove_node<S: StorageBackend<K, W>>(graph: &mut S, node_id: u64) -> Result<(), GraphError>
     where GraphError: From<S::Error>;
+
+    /// Removes the node identified by `key` along with all of its connected edges.
+    ///
+    /// Returns `Ok(false)` without mutating the graph if `key` is not present.
+    ///
+    /// - `graph`: The underlying storage backend from which the node is removed.
+    /// - `key`: The user-facing node key to remove.
+    ///
+    /// # Errors
+    /// Returns a [`GraphError`] if the node removal or associated edge cleanup fails in the storage backend.
+    fn remove_node_by_key<S: StorageBackend<K, W>>(graph: &mut S, key: &K) -> Result<bool, GraphError>
+    where GraphError: From<S::Error> {
+        let Some(node_id) = graph.hashed_nodes_remove(key)? else {
+            return Ok(false);
+        };
+        Self::remove_node(graph, node_id)?;
+        Ok(true)
+    }
 }

@@ -87,7 +87,7 @@ fn edges_work_correctly_after_reuse_directed() {
 
     g.add_node("A".into()).unwrap();
     g.add_node("B".into()).unwrap();
-    g.add_edge("A".into(), "B".into()).unwrap();
+    g.add_edge(&"A".into(), &"B".into()).unwrap();
 
     // Remove B (which had edges from A)
     g.remove_node(&"B".into()).unwrap();
@@ -99,7 +99,7 @@ fn edges_work_correctly_after_reuse_directed() {
     g.add_node("C".into()).unwrap();
 
     // A -> C should work fine
-    g.add_edge("A".into(), "C".into()).unwrap();
+    g.add_edge(&"A".into(), &"C".into()).unwrap();
     assert_eq!(g.degree(&"A".into()).unwrap(), 1);
     assert!(g.contains_edge(&"A".into(), &"C".into()).unwrap());
     assert!(!g.contains_edge(&"A".into(), &"B".into()).unwrap());
@@ -111,7 +111,7 @@ fn edges_work_correctly_after_reuse_undirected() {
 
     g.add_node("A".into()).unwrap();
     g.add_node("B".into()).unwrap();
-    g.add_edge("A".into(), "B".into()).unwrap();
+    g.add_edge(&"A".into(), &"B".into()).unwrap();
 
     assert_eq!(g.degree(&"A".into()).unwrap(), 1);
     assert_eq!(g.degree(&"B".into()).unwrap(), 1);
@@ -120,7 +120,7 @@ fn edges_work_correctly_after_reuse_undirected() {
     assert_eq!(g.degree(&"A".into()).unwrap(), 0);
 
     g.add_node("C".into()).unwrap();
-    g.add_edge("A".into(), "C".into()).unwrap();
+    g.add_edge(&"A".into(), &"C".into()).unwrap();
 
     assert_eq!(g.degree(&"A".into()).unwrap(), 1);
     assert_eq!(g.degree(&"C".into()).unwrap(), 1);
@@ -133,12 +133,12 @@ fn edges_work_correctly_after_reuse_weighted() {
 
     g.add_node("A".into()).unwrap();
     g.add_node("B".into()).unwrap();
-    g.add_edge("A".into(), "B".into(), 3.5).unwrap();
+    g.add_edge(&"A".into(), &"B".into(), &3.5).unwrap();
 
     g.remove_node(&"B".into()).unwrap();
 
     g.add_node("C".into()).unwrap();
-    g.add_edge("A".into(), "C".into(), 2.71).unwrap();
+    g.add_edge(&"A".into(), &"C".into(), &2.71).unwrap();
 
     let neighbours = g.get_neighbours(&"A".into()).unwrap();
     assert_eq!(neighbours.len(), 1);
@@ -152,11 +152,11 @@ fn edges_work_correctly_after_reuse_weighted_directed() {
 
     g.add_node("src".into()).unwrap();
     g.add_node("dst".into()).unwrap();
-    g.add_edge("src".into(), "dst".into(), 42).unwrap();
+    g.add_edge(&"src".into(), &"dst".into(), &42).unwrap();
 
     g.remove_node(&"dst".into()).unwrap();
     g.add_node("new_dst".into()).unwrap();
-    g.add_edge("src".into(), "new_dst".into(), 99).unwrap();
+    g.add_edge(&"src".into(), &"new_dst".into(), &99).unwrap();
 
     let nb = g.get_neighbours(&"src".into()).unwrap();
     assert_eq!(nb.len(), 1);
@@ -240,19 +240,19 @@ fn interleaved_add_remove_cycle() {
     // Round 1: add + remove
     g.add_node(1).unwrap();
     g.add_node(2).unwrap();
-    g.add_edge(1, 2).unwrap();
+    g.add_edge(&1, &2).unwrap();
     g.remove_node(&1).unwrap();
 
     // Round 2: re-add on recycled slot + new edges
     g.add_node(3).unwrap(); // reuses 1's slot
-    g.add_edge(3, 2).unwrap();
+    g.add_edge(&3, &2).unwrap();
     assert!(g.contains_edge(&3, &2).unwrap());
     assert!(!g.contains_node(&1).unwrap());
 
     // Round 3: remove and re-add again
     g.remove_node(&2).unwrap();
     g.add_node(4).unwrap(); // reuses 2's slot
-    g.add_edge(3, 4).unwrap();
+    g.add_edge(&3, &4).unwrap();
 
     assert_eq!(g.node_count(), 2);
     assert!(g.contains_edge(&3, &4).unwrap());
@@ -289,9 +289,9 @@ fn edge_count_stays_consistent_through_reuse() {
     g.add_node(0).unwrap();
     g.add_node(1).unwrap();
     g.add_node(2).unwrap();
-    g.add_edge(0, 1).unwrap();
-    g.add_edge(0, 2).unwrap();
-    g.add_edge(1, 2).unwrap();
+    g.add_edge(&0, &1).unwrap();
+    g.add_edge(&0, &2).unwrap();
+    g.add_edge(&1, &2).unwrap();
 
     assert_eq!(g.edge_count(), 3);
 
@@ -302,8 +302,8 @@ fn edge_count_stays_consistent_through_reuse() {
 
     // Add node 3 (reuses slot of 1)
     g.add_node(3).unwrap();
-    g.add_edge(3, 0).unwrap();
-    g.add_edge(3, 2).unwrap();
+    g.add_edge(&3, &0).unwrap();
+    g.add_edge(&3, &2).unwrap();
 
     assert_eq!(g.edge_count(), 3);
     assert_eq!(g.node_count(), 3);
@@ -316,8 +316,8 @@ fn edge_count_undirected_with_reuse() {
     g.add_node("A".into()).unwrap();
     g.add_node("B".into()).unwrap();
     g.add_node("C".into()).unwrap();
-    g.add_edge("A".into(), "B".into()).unwrap(); // 2 internal edges (both dirs)
-    g.add_edge("B".into(), "C".into()).unwrap(); // 2 more
+    g.add_edge(&"A".into(), &"B".into()).unwrap(); // 2 internal edges (both dirs)
+    g.add_edge(&"B".into(), &"C".into()).unwrap(); // 2 more
 
     assert_eq!(g.edge_count(), 4); // undirected = 2 internal edges per logical edge
 
@@ -325,7 +325,7 @@ fn edge_count_undirected_with_reuse() {
     assert_eq!(g.edge_count(), 0);
 
     g.add_node("D".into()).unwrap(); // reuses B's slot
-    g.add_edge("A".into(), "D".into()).unwrap();
+    g.add_edge(&"A".into(), &"D".into()).unwrap();
     assert_eq!(g.edge_count(), 2);
 }
 
@@ -339,7 +339,7 @@ fn neighbours_after_reuse_show_new_key() {
 
     g.add_node("A".into()).unwrap();
     g.add_node("OLD".into()).unwrap();
-    g.add_edge("A".into(), "OLD".into()).unwrap();
+    g.add_edge(&"A".into(), &"OLD".into()).unwrap();
 
     g.remove_node(&"OLD".into()).unwrap();
     g.add_node("NEW".into()).unwrap(); // reuses OLD's slot
@@ -348,7 +348,7 @@ fn neighbours_after_reuse_show_new_key() {
     assert_eq!(g.degree(&"A".into()).unwrap(), 0);
 
     // Build fresh edge
-    g.add_edge("A".into(), "NEW".into()).unwrap();
+    g.add_edge(&"A".into(), &"NEW".into()).unwrap();
 
     let nb = g.get_neighbours(&"A".into()).unwrap();
     assert_eq!(nb.len(), 1);
@@ -362,13 +362,13 @@ fn neighbours_weighted_after_reuse() {
     g.add_node("A".into()).unwrap();
     g.add_node("B".into()).unwrap();
     g.add_node("C".into()).unwrap();
-    g.add_edge("A".into(), "B".into(), 1.0).unwrap();
-    g.add_edge("A".into(), "C".into(), 2.0).unwrap();
+    g.add_edge(&"A".into(), &"B".into(), &1.0).unwrap();
+    g.add_edge(&"A".into(), &"C".into(), &2.0).unwrap();
 
     g.remove_node(&"B".into()).unwrap();
     g.add_node("D".into()).unwrap(); // reuses B's slot
 
-    g.add_edge("A".into(), "D".into(), 5.0).unwrap();
+    g.add_edge(&"A".into(), &"D".into(), &5.0).unwrap();
 
     let mut nb = g.get_neighbours(&"A".into()).unwrap();
     nb.sort_by(|a, b| a.get_weight().partial_cmp(b.get_weight()).unwrap());
@@ -460,7 +460,7 @@ fn stress_edges_survive_reuse() {
         g.add_node(i).unwrap();
     }
     for i in 0..9 {
-        g.add_edge(i, i + 1).unwrap();
+        g.add_edge(&i, &(i + 1)).unwrap();
     }
     assert_eq!(g.edge_count(), 9);
 
@@ -470,8 +470,8 @@ fn stress_edges_survive_reuse() {
 
     // Add node 50 (reuses 5's slot), reconnect
     g.add_node(50).unwrap();
-    g.add_edge(4, 50).unwrap();
-    g.add_edge(50, 6).unwrap();
+    g.add_edge(&4, &50).unwrap();
+    g.add_edge(&50, &6).unwrap();
 
     assert_eq!(g.edge_count(), 9);
     assert!(g.contains_edge(&4, &50).unwrap());
@@ -492,7 +492,7 @@ fn remove_all_nodes_then_rebuild() {
         g.add_node(i).unwrap();
     }
     for i in 0..4 {
-        g.add_edge(i, i + 1).unwrap();
+        g.add_edge(&i, &(i + 1)).unwrap();
     }
 
     // Remove everything
@@ -507,7 +507,7 @@ fn remove_all_nodes_then_rebuild() {
         g.add_node(i).unwrap();
     }
     for i in 100..104 {
-        g.add_edge(i, i + 1).unwrap();
+        g.add_edge(&i, &(i + 1)).unwrap();
     }
 
     assert_eq!(g.node_count(), 5);
@@ -555,7 +555,7 @@ fn self_loop_on_reused_slot() {
     g.remove_node(&1).unwrap();
 
     g.add_node(2).unwrap(); // reuses slot 1
-    g.add_edge(2, 2).unwrap(); // self-loop
+    g.add_edge(&2, &2).unwrap(); // self-loop
 
     assert!(g.contains_edge(&2, &2).unwrap());
     assert_eq!(g.degree(&2).unwrap(), 1);
@@ -577,9 +577,9 @@ fn full_lifecycle_weighted_directed() {
     g.add_node("beta".into()).unwrap();
     g.add_node("gamma".into()).unwrap();
 
-    g.add_edge("alpha".into(), "beta".into(), 1.5).unwrap();
-    g.add_edge("beta".into(), "gamma".into(), 2.5).unwrap();
-    g.add_edge("gamma".into(), "alpha".into(), 3.5).unwrap();
+    g.add_edge(&"alpha".into(), &"beta".into(), &1.5).unwrap();
+    g.add_edge(&"beta".into(), &"gamma".into(), &2.5).unwrap();
+    g.add_edge(&"gamma".into(), &"alpha".into(), &3.5).unwrap();
 
     assert_eq!(g.edge_count(), 3);
 
@@ -590,8 +590,8 @@ fn full_lifecycle_weighted_directed() {
 
     // Add delta on beta's recycled slot
     g.add_node("delta".into()).unwrap();
-    g.add_edge("alpha".into(), "delta".into(), 10.0).unwrap();
-    g.add_edge("delta".into(), "gamma".into(), 20.0).unwrap();
+    g.add_edge(&"alpha".into(), &"delta".into(), &10.0).unwrap();
+    g.add_edge(&"delta".into(), &"gamma".into(), &20.0).unwrap();
 
     assert_eq!(g.edge_count(), 3);
     assert!(g.contains_edge(&"alpha".into(), &"delta".into()).unwrap());

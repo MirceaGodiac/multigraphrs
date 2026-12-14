@@ -30,89 +30,65 @@ pub struct DiskNode{
     pub reverse_capacity: u64,
 }
 
-impl DiskNode{
+const _: () = assert!(std::mem::size_of::<DiskNode>() == 64);
+const _: () = assert!(std::mem::align_of::<DiskNode>() == 8);
+
+impl DiskNode {
     /// Constructs a new `DiskNode` with zero edges. All arguments are **copied** (`u64` is `Copy`). Pass `u64::MAX` for
     /// the offset parameters to indicate an uninitialized node.
     ///
     /// `node_idx` provides the zero-based node index needed for position calculations.
     /// `list_edges_offset` provides the byte offset of the forward edge block in `structure.bin`.
     /// `list_reverse_edges_offset` provides the byte offset of the reverse edge block in `reverse_structure.bin`.
-    pub fn new(node_idx: u64, list_edges_offset: u64,list_reverse_edges_offset: u64) -> Self{
-        Self { sequence: 0, node_idx, list_edges_offset, number_of_edges: 0, list_reverse_edges_offset, number_of_reverse_edges: 0, capacity: DISK_NODE_INITIAL_CAPACITY, reverse_capacity: DISK_NODE_INITIAL_CAPACITY}   
+    #[must_use]
+    pub fn new(node_idx: u64, list_edges_offset: u64, list_reverse_edges_offset: u64) -> Self {
+        Self {
+            sequence: 0,
+            node_idx,
+            list_edges_offset,
+            number_of_edges: 0,
+            list_reverse_edges_offset,
+            number_of_reverse_edges: 0,
+            capacity: DISK_NODE_INITIAL_CAPACITY,
+            reverse_capacity: DISK_NODE_INITIAL_CAPACITY,
+        }
     }
+
     /// Returns the byte offset of this node's forward edge block.
-    pub fn get_edge_offset(&self) -> u64{
+    #[must_use]
+    pub fn get_edge_offset(&self) -> u64 {
         self.list_edges_offset
     }
 
     /// Returns the capacity of the forward edge block.
-    pub fn get_capacity(&self) -> u64{
+    #[must_use]
+    pub fn get_capacity(&self) -> u64 {
         self.capacity
     }
 
     /// Returns the number of forward edges for this node.
-    pub fn get_number_of_edges(&self) -> u64{
+    #[must_use]
+    pub fn get_number_of_edges(&self) -> u64 {
         self.number_of_edges
     }
 
     /// Reinterprets this `DiskNode` as a raw byte slice for disk serialization.
     /// The slice is valid for the lifetime of `self`.
-    ///
-    /// # Safety
-    /// Uses `unsafe` pointer casting. This is sound because `DiskNode` is
-    /// `#[repr(C)]` and derives `Pod`.
-    pub fn convert_to_bytes(&self) -> &[u8]{
-        unsafe{
-            std::slice::from_raw_parts(self as *const DiskNode as *const u8, std::mem::size_of::<DiskNode>())
-        }
+    #[must_use]
+    pub fn convert_to_bytes(&self) -> &[u8] {
+        bytemuck::bytes_of(self)
     }
 
     /// Verifies if the node has enough capacity to add another forward edge.
-    pub fn verify_enough_capacity(&self) -> bool{
-        self.capacity >= (self.number_of_edges + 1) * size_of::<DiskEdge>() as u64 
+    #[must_use]
+    pub fn verify_enough_capacity(&self) -> bool {
+        self.capacity >= (self.number_of_edges + 1) * size_of::<DiskEdge>() as u64
     }
 
     /// Verifies if the node has enough reverse capacity to add another reverse edge.
-    pub fn verify_enough_reverse_capacity(&self) -> bool{
+    #[must_use]
+    pub fn verify_enough_reverse_capacity(&self) -> bool {
         self.reverse_capacity >= (self.number_of_reverse_edges + 1) * size_of::<u64>() as u64
-    }
-
-    /// Returns a reference to the sequence as an AtomicU64, allowing atomic operations
-    /// directly on the memory-mapped file.
-    pub fn sequence_atomic(&self) -> &std::sync::atomic::AtomicU64 {
-        unsafe {
-            &*( (&self.sequence) as *const u64 as *const std::sync::atomic::AtomicU64 )
-        }
-    }
-
-    /// Acquires the write lock using a spinlock. Changes sequence from Even to Odd.
-    pub fn lock_for_write(&self) {
-        let atomic_seq = self.sequence_atomic();
-        let mut current_seq = atomic_seq.load(std::sync::atomic::Ordering::Relaxed);
-        loop {
-            if current_seq % 2 != 0 {
-                std::hint::spin_loop();
-                current_seq = atomic_seq.load(std::sync::atomic::Ordering::Relaxed);
-                continue;
-            }
-            match atomic_seq.compare_exchange_weak(
-                current_seq,
-                current_seq + 1,
-                std::sync::atomic::Ordering::Acquire,
-                std::sync::atomic::Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(actual) => current_seq = actual,
-            }
-        }
-    }
-
-    /// Releases the write lock. Changes sequence from Odd to Even.
-    pub fn unlock_for_write(&self) {
-        let atomic_seq = self.sequence_atomic();
-        let current_seq = atomic_seq.load(std::sync::atomic::Ordering::Relaxed);
-        // It should be odd right now
-        atomic_seq.store(current_seq + 1, std::sync::atomic::Ordering::Release);
     }
 }
 

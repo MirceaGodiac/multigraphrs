@@ -9,8 +9,8 @@ fn neighbours_directed_basic() {
     g.add_node("B".into()).unwrap();
     g.add_node("C".into()).unwrap();
 
-    g.add_edge("A".into(), "B".into()).unwrap();
-    g.add_edge("A".into(), "C".into()).unwrap();
+    g.add_edge(&"A".into(), &"B".into()).unwrap();
+    g.add_edge(&"A".into(), &"C".into()).unwrap();
 
     let neighbours = g.get_neighbours(&"A".into()).unwrap();
     assert_eq!(neighbours.len(), 2);
@@ -34,7 +34,7 @@ fn neighbours_directed_only_outgoing() {
     let mut g = RamMultiGraph::<u32, u32, Directed>::new();
     g.add_node(1).unwrap();
     g.add_node(2).unwrap();
-    g.add_edge(1, 2).unwrap();
+    g.add_edge(&1, &2).unwrap();
 
     // Node 2 has no outgoing edges
     let neighbours = g.get_neighbours(&2).unwrap();
@@ -50,8 +50,8 @@ fn neighbours_undirected_basic() {
     g.add_node(2).unwrap();
     g.add_node(3).unwrap();
 
-    g.add_edge(1, 2).unwrap();
-    g.add_edge(1, 3).unwrap();
+    g.add_edge(&1, &2).unwrap();
+    g.add_edge(&1, &3).unwrap();
 
     let n1 = g.get_neighbours(&1).unwrap();
     assert_eq!(n1.len(), 2);
@@ -70,7 +70,7 @@ fn neighbours_weighted_directed_basic() {
     g.add_node("X".into()).unwrap();
     g.add_node("Y".into()).unwrap();
 
-    g.add_edge("X".into(), "Y".into(), 3.5).unwrap();
+    g.add_edge(&"X".into(), &"Y".into(), &3.5).unwrap();
 
     let neighbours = g.get_neighbours(&"X".into()).unwrap();
     assert_eq!(neighbours.len(), 1);
@@ -86,7 +86,7 @@ fn neighbours_weighted_basic() {
     g.add_node(10).unwrap();
     g.add_node(20).unwrap();
 
-    g.add_edge(10, 20, 500).unwrap();
+    g.add_edge(&10, &20, &500).unwrap();
 
     let n10 = g.get_neighbours(&10).unwrap();
     assert_eq!(n10.len(), 1);
@@ -133,8 +133,8 @@ fn neighbours_after_removing_neighbour() {
     g.add_node("B".into()).unwrap();
     g.add_node("C".into()).unwrap();
 
-    g.add_edge("A".into(), "B".into()).unwrap();
-    g.add_edge("A".into(), "C".into()).unwrap();
+    g.add_edge(&"A".into(), &"B".into()).unwrap();
+    g.add_edge(&"A".into(), &"C".into()).unwrap();
 
     g.remove_node(&"B".into()).unwrap();
 
@@ -151,9 +151,9 @@ fn neighbours_with_parallel_edges() {
     g.add_node(1).unwrap();
     g.add_node(2).unwrap();
 
-    g.add_edge(1, 2).unwrap();
-    g.add_edge(1, 2).unwrap();
-    g.add_edge(1, 2).unwrap();
+    g.add_edge(&1, &2).unwrap();
+    g.add_edge(&1, &2).unwrap();
+    g.add_edge(&1, &2).unwrap();
 
     let neighbours = g.get_neighbours(&1).unwrap();
     assert_eq!(neighbours.len(), 3);

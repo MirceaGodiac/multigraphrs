@@ -37,13 +37,17 @@ impl FromDiskBytes for NodeId{
     /// # Arguments
     /// * `bytes` - The byte slice containing the serialized `NodeId`.
     fn from_bytes(bytes: &[u8]) -> Self {
-        *bytemuck::from_bytes(bytes)
+        bytemuck::pod_read_unaligned(bytes)
     }
 }
 
-impl AsDiskBytes for NodeId{
-
+impl AsDiskBytes for NodeId {
     fn as_disk_bytes(&self) -> Vec<u8> {
         bytemuck::bytes_of(self).to_vec()
+    }
+
+    #[inline]
+    fn with_disk_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        f(bytemuck::bytes_of(self))
     }
 }

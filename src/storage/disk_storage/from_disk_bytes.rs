@@ -19,10 +19,12 @@ pub trait FromDiskBytes {
 /// `bytes` is needed to provide the raw UTF-8 disk data to deserialize from.
 ///
 /// # Panics
-/// Panics (via `unwrap`) if the bytes are not valid UTF-8.
-impl FromDiskBytes for String{
+/// Panics if the bytes are not valid UTF-8.
+impl FromDiskBytes for String {
     fn from_bytes(bytes: &[u8]) -> Self {
-        std::str::from_utf8(bytes).unwrap().to_string()
+        std::str::from_utf8(bytes)
+            .expect("Fatal: Corrupted disk read! Invalid UTF-8 in String weight/key")
+            .to_string()
     }
 }
 
@@ -55,11 +57,23 @@ impl_from_disk_bytes_numeric!(
 
 pub trait AsDiskBytes {
     fn as_disk_bytes(&self) -> Vec<u8>;
+
+    /// Borrows or stack-encodes the serialized byte representation of `self`
+    /// without heap allocation when possible.
+    fn with_disk_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        let bytes = self.as_disk_bytes();
+        f(&bytes)
+    }
 }
 
 impl AsDiskBytes for String {
     fn as_disk_bytes(&self) -> Vec<u8> {
         self.as_bytes().to_vec()
+    }
+
+    #[inline]
+    fn with_disk_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        f(self.as_bytes())
     }
 }
 
@@ -69,6 +83,12 @@ macro_rules! impl_as_disk_bytes_numeric {
             impl AsDiskBytes for $t {
                 fn as_disk_bytes(&self) -> Vec<u8> {
                     self.to_le_bytes().to_vec()
+                }
+
+                #[inline]
+                fn with_disk_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+                    let arr = self.to_le_bytes();
+                    f(&arr)
                 }
             }
         )*

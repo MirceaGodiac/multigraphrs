@@ -1,4 +1,3 @@
-use std::{fs, path::PathBuf};
 
 use multigraphrs::{Directed, DiskMultiGraph, DiskStorage, GraphError, MultiGraph, RamMultiGraph, Undirected, Weighted, WeightedDirected};
 
@@ -14,9 +13,9 @@ fn test_remove_node_directed() {
     // A -> B
     // A -> C
     // C -> B
-    graph.add_edge("A".into(), "B".into()).unwrap();
-    graph.add_edge("A".into(), "C".into()).unwrap();
-    graph.add_edge("C".into(), "B".into()).unwrap();
+    graph.add_edge(&"A".into(), &"B".into()).unwrap();
+    graph.add_edge(&"A".into(), &"C".into()).unwrap();
+    graph.add_edge(&"C".into(), &"B".into()).unwrap();
 
     assert_eq!(graph.degree(&"A".into()).unwrap(), 2);
     assert_eq!(graph.degree(&"C".into()).unwrap(), 1);
@@ -42,7 +41,7 @@ fn test_remove_node_undirected() {
     graph.add_node("Y".into()).unwrap();
     
     // X <-> Y
-    graph.add_edge("X".into(), "Y".into()).unwrap();
+    graph.add_edge(&"X".into(), &"Y".into()).unwrap();
     
     assert_eq!(graph.degree(&"X".into()).unwrap(), 1);
     assert_eq!(graph.degree(&"Y".into()).unwrap(), 1);
@@ -61,7 +60,7 @@ fn test_remove_node_weighted() {
     graph.add_node("N1".into()).unwrap();
     graph.add_node("N2".into()).unwrap();
     
-    graph.add_edge("N1".into(), "N2".into(), 5.5).unwrap();
+    graph.add_edge(&"N1".into(), &"N2".into(), &5.5).unwrap();
     
     assert_eq!(graph.degree(&"N1".into()).unwrap(), 1);
     
@@ -76,7 +75,7 @@ fn test_remove_node_weighted_directed() {
     graph.add_node("Source".into()).unwrap();
     graph.add_node("Dest".into()).unwrap();
     
-    graph.add_edge("Source".into(), "Dest".into(), 10.0).unwrap();
+    graph.add_edge(&"Source".into(), &"Dest".into(), &10.0).unwrap();
     
     assert_eq!(graph.degree(&"Source".into()).unwrap(), 1);
     
@@ -122,10 +121,8 @@ fn remove_same_node_twice_returns_error() {
 
 #[test]
 fn remove_node_in_disk(){
-    let mut dir = PathBuf::from("/home/missuki/Documents/rust_temp/");
-    dir.push(format!("multigraphrs_stress_{}", "remove_node"));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let temp_dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir.path().to_path_buf();
 
     let backend = DiskStorage::<u32, u32>::new(&dir);
     let mut graph: DiskMultiGraph<u32, u32, Undirected> = MultiGraph::with_backend(backend);

@@ -64,9 +64,9 @@ impl From<DbError> for GraphError {
 impl PartialEq for GraphError {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::NodeNotFound, Self::NodeNotFound) => true,
-            (Self::NodeAlreadyExists, Self::NodeAlreadyExists) => true,
-            (Self::EdgeDoesntExist, Self::EdgeDoesntExist) => true,
+            (Self::NodeNotFound, Self::NodeNotFound)
+            | (Self::NodeAlreadyExists, Self::NodeAlreadyExists)
+            | (Self::EdgeDoesntExist, Self::EdgeDoesntExist) => true,
             (Self::Db(d1), Self::Db(d2)) => d1 == d2,
             _ => false,
         }

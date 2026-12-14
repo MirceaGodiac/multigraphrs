@@ -40,7 +40,6 @@ fn test_serialize_deserialize_roundtrip() {
     let mut tx = WalTransaction::new();
     tx.write_bytes(FileId::Node, 100, &[10, 20, 30]);
     tx.zero_mmap(FileId::Structure, 0, 64);
-    tx.copy_within(FileId::Reverse, 0, 32, 64);
     tx.increase_file_size(FileId::Data, 8192);
 
     let bytes = tx.serialize();
@@ -52,7 +51,7 @@ fn test_serialize_deserialize_roundtrip() {
     let mut file = fs::OpenOptions::new().read(true).open(&wal_path).unwrap();
     let txns = WalTransaction::deserialize_all(&mut file).unwrap();
     assert_eq!(txns.len(), 1);
-    assert_eq!(txns[0].records.len(), 4);
+    assert_eq!(txns[0].records.len(), 3);
 
     // Verify the first record
     match &txns[0].records[0] {

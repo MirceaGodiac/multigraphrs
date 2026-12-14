@@ -1,14 +1,86 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{Write, Read, Seek};
+use std::io::{Read, Seek, Write};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use crate::storage::disk_storage::file_manager::FileManager;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::core::db_error::DbError;
+use crate::core::number_conversion::offset_to_usize;
+use crate::storage::disk_storage::file_manager::FileManager;
+
+const INIT_CAP_TRANSACTION: usize = 1 << 10;
+const POISON_NUMBER: [u8; 8] = 0xdead_beef_dead_beef_u64.to_be_bytes();
+const CRC32C_POLY: u32 = 0x82F6_3B78;
+
+#[allow(clippy::indexing_slicing)]
+const fn generate_crc32c_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ CRC32C_POLY
+            } else {
+                crc >> 1
+            };
+            bit += 1;
+        }
+        tables[0][i] = crc;
+        i += 1;
+    }
+
+    let mut t = 1usize;
+    while t < 8 {
+        let mut j = 0usize;
+        while j < 256 {
+            let prev = tables[t - 1][j];
+            tables[t][j] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            j += 1;
+        }
+        t += 1;
+    }
+    tables
+}
+
+const CRC32C_TABLES: [[u32; 256]; 8] = generate_crc32c_tables();
+
+#[inline]
+fn table_lookup(table_idx: usize, byte: u8) -> u32 {
+    CRC32C_TABLES
+        .get(table_idx)
+        .and_then(|row| row.get(usize::from(byte)))
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Computes a Slice-by-8 Castagnoli CRC32C update over `data`.
+fn crc32c_update(mut crc: u32, data: &[u8]) -> u32 {
+    crc = !crc;
+    let (chunks, remainder) = data.as_chunks::<8>();
+    for &[b0, b1, b2, b3, b4, b5, b6, b7] in chunks {
+        let lo = u32::from_le_bytes([b0, b1, b2, b3]) ^ crc;
+        let hi = u32::from_le_bytes([b4, b5, b6, b7]);
+        crc = table_lookup(7, (lo & 0xFF) as u8)
+            ^ table_lookup(6, ((lo >> 8) & 0xFF) as u8)
+            ^ table_lookup(5, ((lo >> 16) & 0xFF) as u8)
+            ^ table_lookup(4, ((lo >> 24) & 0xFF) as u8)
+            ^ table_lookup(3, (hi & 0xFF) as u8)
+            ^ table_lookup(2, ((hi >> 8) & 0xFF) as u8)
+            ^ table_lookup(1, ((hi >> 16) & 0xFF) as u8)
+            ^ table_lookup(0, ((hi >> 24) & 0xFF) as u8);
+    }
+    for &b in remainder {
+        crc = (crc >> 8) ^ table_lookup(0, ((crc ^ u32::from(b)) & 0xFF) as u8);
+    }
+    !crc
+}
 
 /// Identifies which backing file a WAL record targets.
-///
-/// Each variant maps to one of the four memory-mapped data files
-/// that make up the on-disk graph storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FileId {
     Node = 0,
@@ -21,73 +93,105 @@ pub enum FileId {
 
 impl FileId {
     /// Converts a `u8` value into an `Option<FileId>`.
+    #[must_use]
     pub fn from_u8(val: u8) -> Option<Self> {
         match val {
-            0 => Some(FileId::Node),
-            1 => Some(FileId::Structure),
-            2 => Some(FileId::Reverse),
-            3 => Some(FileId::Data),
-            4 => Some(FileId::NodeId),
-            5 => Some(FileId::NodeValue),
+            0 => Some(Self::Node),
+            1 => Some(Self::Structure),
+            2 => Some(Self::Reverse),
+            3 => Some(Self::Data),
+            4 => Some(Self::NodeId),
+            5 => Some(Self::NodeValue),
             _ => None,
         }
+    }
+
+    #[inline]
+    const fn bit_mask(self) -> u8 {
+        1u8 << (self as u8)
     }
 }
 
 /// A single operation to be replayed against a data file.
-///
-/// Each record captures exactly one mutation so the WAL can
-/// faithfully reconstruct the state of the data files after a crash.
 #[derive(Debug, Clone)]
 pub enum WalRecord {
     /// Overwrite bytes at the given offset.
-    Write { file_id: FileId, offset: u64, start_bytes: u64, len_bytes: u64 },
+    Write {
+        file_id: FileId,
+        offset: u64,
+        start_bytes: u64,
+        len_bytes: u64,
+    },
     /// Zero out the byte range `[offset, end)`.
-    Zero { file_id: FileId, offset: u64, end: u64 },
-    /// Double (or grow by 4 GB) the file, recording the target `size`
-    /// so replay can skip the resize if the file is already large enough.
+    Zero {
+        file_id: FileId,
+        offset: u64,
+        end: u64,
+    },
+    /// Grow the file, recording the target `size` so replay can skip redundant resizes.
     IncreaseFileSize { file_id: FileId, size: u64 },
 }
 
-
 impl WalRecord {
     /// Returns the [`FileId`] this record targets.
+    #[must_use]
     pub fn file_id(&self) -> FileId {
         match self {
-            WalRecord::Write { file_id, .. } => *file_id,
-            WalRecord::Zero { file_id, .. } => *file_id,
-            WalRecord::IncreaseFileSize { file_id, .. } => *file_id,
+            Self::Write { file_id, .. }
+            | Self::Zero { file_id, .. }
+            | Self::IncreaseFileSize { file_id, .. } => *file_id,
+        }
+    }
+
+    const fn serialized_len(&self) -> usize {
+        match self {
+            Self::Write { .. } => 26,
+            Self::Zero { .. } => 18,
+            Self::IncreaseFileSize { .. } => 10,
         }
     }
 }
 
-
 #[derive(Debug)]
-pub enum WalError{
+pub enum WalError {
     DifferentLengths,
 }
-// Struct to keep the information of the bytes written inside the wal transaction
+
 #[derive(Debug, Clone, Copy)]
-struct MapInfo{
-    pub end: u64,
-    pub arena_offset: u64,
-    pub arena_len: u64,
+enum OverlaySource {
+    Arena { offset: u64, len: u64 },
+    Zero,
 }
 
-impl MapInfo{
-    pub fn new(end: u64, arena_offset: u64, arena_len: u64) -> Self{
-        Self {end, arena_offset, arena_len}
+#[derive(Debug, Clone, Copy)]
+struct MapInfo {
+    end: u64,
+    source: OverlaySource,
+}
+
+impl MapInfo {
+    const fn new(end: u64, source: OverlaySource) -> Self {
+        Self { end, source }
     }
 }
+
+#[derive(Debug, Default)]
+struct WalOverlay {
+    map_writes: BTreeMap<(FileId, u64), MapInfo>,
+    indexed_up_to: usize,
+}
+
 /// A group of [`WalRecord`]s that are committed atomically.
 ///
-/// The transaction is serialized with a checksum so that partially-written
-/// transactions (due to a crash) are detected and skipped during replay.
+/// Writes append directly to `arena_buf` and `records` with zero tree-map overhead;
+/// the disjoint interval index for read-your-own-writes (`read_bytes`) is built
+/// lazily only if an uncommitted read hits a file dirtied by this transaction.
 #[derive(Debug)]
-pub struct WalTransaction{
+pub struct WalTransaction {
     pub records: Vec<WalRecord>,
-    map_writes: BTreeMap<(FileId, u64), MapInfo>,
     pub arena_buf: Vec<u8>,
+    overlay: RefCell<WalOverlay>,
+    dirty_files_mask: u8,
 }
 
 impl Default for WalTransaction {
@@ -96,22 +200,128 @@ impl Default for WalTransaction {
     }
 }
 
-const INIT_CAP_TRANSACTION: usize = 1<<10;
-const POISON_NUMBER: &[u8] = &0xdead_beef_dead_beef_u64.to_be_bytes();
-
-fn poison_dst(dst: &mut[u8]){
-    let n = dst.len().min(8);
-    dst[..n].copy_from_slice(&POISON_NUMBER[..n]);
+fn poison_dst(dst: &mut [u8]) {
+    let n = dst.len().min(POISON_NUMBER.len());
+    if let (Some(dst_head), Some(poison_head)) = (dst.get_mut(..n), POISON_NUMBER.get(..n)) {
+        dst_head.copy_from_slice(poison_head);
+    }
 }
-impl WalTransaction {
-    /// Creates a new, empty transaction.
-    pub fn new() -> Self {
-            Self { records: Vec::new(), arena_buf: Vec::with_capacity(INIT_CAP_TRANSACTION), map_writes: BTreeMap::new() }
+
+fn split_right_tail(
+    file_id: FileId,
+    new_end: u64,
+    meta: MapInfo,
+) -> ((FileId, u64), MapInfo) {
+    let source = match meta.source {
+        OverlaySource::Zero => OverlaySource::Zero,
+        OverlaySource::Arena { offset, len } => {
+            let delta = meta.end - new_end;
+            OverlaySource::Arena {
+                offset: offset + len - delta,
+                len: delta,
+            }
+        }
+    };
+    ((file_id, new_end), MapInfo::new(meta.end, source))
+}
+
+fn truncate_left_source(source: &mut OverlaySource, kept_len: u64) {
+    if let OverlaySource::Arena { len, .. } = source {
+        *len = kept_len;
+    }
+}
+
+fn insert_disjoint(
+    map_writes: &mut BTreeMap<(FileId, u64), MapInfo>,
+    file_id: FileId,
+    new_offset: u64,
+    len: u64,
+    source: OverlaySource,
+) {
+    if len == 0 {
+        return;
     }
 
-    /// Appends a [`WalRecord::Write`] that overwrites `bytes` at `offset` and inserts the write in
-    /// the btreemap to be able to read from the wal transaction
+    let new_end = new_offset.saturating_add(len);
+    let mut right_tail: Option<((FileId, u64), MapInfo)> = None;
+
+    if let Some((&(_, start_offset), meta)) = map_writes
+        .range_mut((file_id, 0)..(file_id, new_offset))
+        .next_back()
+        && meta.end > new_offset
+    {
+        if meta.end > new_end {
+            right_tail = Some(split_right_tail(file_id, new_end, *meta));
+        }
+        meta.end = new_offset;
+        truncate_left_source(&mut meta.source, new_offset - start_offset);
+    }
+
+    if let Some((key, meta)) = right_tail {
+        map_writes.insert(key, meta);
+    } else {
+        loop {
+            let next_entry = map_writes
+                .range((file_id, new_offset)..(file_id, new_end))
+                .next()
+                .map(|(&(_, start), &meta)| (start, meta));
+
+            let Some((start, meta)) = next_entry else {
+                break;
+            };
+            map_writes.remove(&(file_id, start));
+            if meta.end > new_end {
+                right_tail = Some(split_right_tail(file_id, new_end, meta));
+                break;
+            }
+        }
+        if let Some((key, meta)) = right_tail {
+            map_writes.insert(key, meta);
+        }
+    }
+
+    map_writes.insert((file_id, new_offset), MapInfo::new(new_end, source));
+}
+
+impl WalTransaction {
+    /// Creates a new, empty transaction.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            records: Vec::new(),
+            arena_buf: Vec::with_capacity(INIT_CAP_TRANSACTION),
+            overlay: RefCell::new(WalOverlay::default()),
+            dirty_files_mask: 0,
+        }
+    }
+
+    fn from_deserialized(records: Vec<WalRecord>, arena_buf: Vec<u8>) -> Self {
+        let mut mask = 0u8;
+        for rec in &records {
+            if matches!(rec, WalRecord::Write { .. } | WalRecord::Zero { .. }) {
+                mask |= rec.file_id().bit_mask();
+            }
+        }
+        Self {
+            records,
+            arena_buf,
+            overlay: RefCell::new(WalOverlay::default()),
+            dirty_files_mask: mask,
+        }
+    }
+
+    /// Appends a [`WalRecord::Write`] overwriting `bytes` at `offset`.
     pub fn write_bytes(&mut self, file_id: FileId, offset: u64, bytes: &[u8]) {
+        if bytes.is_empty() {
+            let start_offset = self.arena_buf.len() as u64;
+            self.records.push(WalRecord::Write {
+                file_id,
+                offset,
+                start_bytes: start_offset,
+                len_bytes: 0,
+            });
+            return;
+        }
         let start_offset = self.arena_buf.len() as u64;
         let len_bytes = bytes.len() as u64;
         self.arena_buf.extend_from_slice(bytes);
@@ -119,286 +329,389 @@ impl WalTransaction {
             file_id,
             offset,
             start_bytes: start_offset,
-            len_bytes: bytes.len() as u64,
+            len_bytes,
         });
-
-        self.insert_disjoint(file_id, offset, len_bytes, start_offset);
-    }
-
-    //#TODO I need to refactor this shit as the function is too big
-    // It inserts the bytes into the BTreeMap and if it happends that overlaps with existent bytes,
-    // it will split those and create disjoint ranges
-    fn insert_disjoint(&mut self, file_id: FileId, new_offset: u64, len: u64, arena_offset: u64){
-        if len == 0{ return; }
-
-        let new_end_offset = new_offset + len;
-        let left_range = (file_id, 0) .. (file_id, new_offset);
-        // The right tail would represent the rest of the block in the right
-        let mut right_tail = None;
-
-        if let Some((&(_, start_offset), meta)) = self.map_writes.range_mut(left_range).next_back(){
-            if meta.end > new_offset{
-                if meta.end > new_end_offset{
-                    let delta = meta.end - new_end_offset;
-                    let right_tail_arena_start = meta.arena_offset + meta.arena_len - delta;
-                    let right_tail_arena_len = delta;
-                    right_tail = Some(
-                        ((file_id, new_end_offset),
-                        MapInfo::new(meta.end, right_tail_arena_start, right_tail_arena_len)
-                    ));
-                }
-                meta.end = new_offset;
-                meta.arena_len = new_offset - start_offset;
-            }
-        }
-
-        if let Some((key, meta)) = right_tail{
-            self.map_writes.insert(key, meta);
-        } else {
-            loop{
-                let inside_range = (file_id, new_offset) .. (file_id, new_end_offset);
-                let next_entry = self.map_writes.range(inside_range)
-                    .next()
-                    .map(|(&(_,start), &meta)| {
-                        (start, meta)
-                    });
-
-                match next_entry{
-                    Some((start, meta)) =>{
-                        self.map_writes.remove(&(file_id, start));
-                        if meta.end > new_end_offset{
-                            let delta = meta.end - new_end_offset;
-                            let right_tail_arena_len = delta;
-                            let right_tail_arena_offset = meta.arena_offset + meta.arena_len - delta;
-                            let map_info = MapInfo::new(meta.end, right_tail_arena_offset, right_tail_arena_len);
-                            right_tail = Some(
-                                ((file_id, new_end_offset), 
-                                 map_info)
-                            );
-                            break;
-                        }
-                    },
-                    None => break, 
-                }
-            }
-            if let Some((key, value)) = right_tail{
-                self.map_writes.insert(key, value);
-            }
-        }
-        
-        let key = (file_id, new_offset);
-        let map_info = MapInfo::new(new_end_offset, arena_offset, len);
-        self.map_writes.insert(key, map_info);
-    }
-
-
-    /// Reads the written bytes in the given range and uses the last arg as the dest so the function doesnt
-    /// allocate more memory and the caller has the abillity to use one vector for multiple calls
-    ///
-    /// ! The length of the commited will be the length of the bytes read
-    /// if the function has any errors, it will write 0xdeadbeefdeadbeef in the first 8 bytes
-    /// 
-    pub fn read_bytes(&self, file_id: FileId, commited: &[u8], offset: u64, dst: &mut[u8]) -> Result<(), WalError>{
-
-        let len = commited.len();
-        
-        if commited.len() != dst.len(){
-            poison_dst(dst);
-            return Err(WalError::DifferentLengths);
-        }
-        
-        dst[..len].copy_from_slice(commited);
-        let mut iterator = self.map_writes.range((file_id, 0) .. (file_id, offset + len as u64));
-        while let Some((&(_, start_offet), meta)) = iterator
-            .next_back(){
-            if meta.end < offset{
-                break;
-            }
-
-            let end = meta.end.min(offset + len as u64);
-            let start = start_offet.max(offset);
-            let delta_start = start - start_offet;
-            let delta_end = meta.end - end;
-
-            let arena_start = (meta.arena_offset + delta_start) as usize;
-            let arena_end = (meta.arena_offset + meta.arena_len - delta_end) as usize;
-
-            dst[(start - offset) as usize .. (end - offset) as usize].copy_from_slice(&self.arena_buf[arena_start .. arena_end]);
-        }
-        Ok(())
+        self.dirty_files_mask |= file_id.bit_mask();
     }
 
     /// Appends a [`WalRecord::Zero`] that zeroes the range `[offset, end)`.
     pub fn zero_mmap(&mut self, file_id: FileId, offset: u64, end: u64) {
-        self.records.push(WalRecord::Zero { file_id, offset, end });
-    }
-
-    /// Appends a [`WalRecord::IncreaseFileSize`] that records the new target `size`.
-    pub fn increase_file_size(&mut self, file_id: FileId, size: u64) {
-        self.records.push(WalRecord::IncreaseFileSize { file_id, size });
-    }
-
-    /// Computes a simple additive checksum over `payload`.
-    ///
-    /// This is intentionally lightweight — it catches torn writes and
-    /// accidental corruption but is not cryptographic.
-    fn calculate_checksum(payload: &[u8]) -> u32 {
-        let mut sum = 0u32;
-        for &b in payload {
-            sum = sum.wrapping_add(b as u32);
+        self.records.push(WalRecord::Zero {
+            file_id,
+            offset,
+            end,
+        });
+        if end > offset {
+            self.dirty_files_mask |= file_id.bit_mask();
         }
-        sum
     }
 
-    /// Serializes the transaction into a self-describing byte vector.
-    ///
-    /// Wire format:
-    /// ```text
-    /// [WALT magic (4 bytes)]
-    /// [payload length (4 bytes LE)]
-    /// [checksum (4 bytes LE)]
-    /// [payload ...]
-    ///   - record count (4 bytes LE)
-    ///   - for each record: type (1 byte), file_id (1 byte), fields...
-    /// ```
-    pub fn serialize(&self) -> Vec<u8> {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"WALT");
-        buf.extend_from_slice(&(self.arena_buf.len()).to_le_bytes());
-        buf.extend_from_slice(&self.arena_buf);
-        let mut payload: Vec<u8> = Vec::new();
-        payload.extend_from_slice(&(self.records.len() as u32).to_le_bytes());
-        for record in &self.records {
-            match record {
-                WalRecord::Write { file_id, offset, start_bytes, len_bytes } => {
-                    payload.push(0);
-                    payload.push(*file_id as u8);
-                    payload.extend_from_slice(&offset.to_le_bytes());
-                    payload.extend_from_slice(&start_bytes.to_le_bytes());
-                    payload.extend_from_slice(&len_bytes.to_le_bytes());
+    /// Appends a [`WalRecord::IncreaseFileSize`] recording the new target `size`.
+    pub fn increase_file_size(&mut self, file_id: FileId, size: u64) {
+        self.records
+            .push(WalRecord::IncreaseFileSize { file_id, size });
+    }
+
+    fn sync_overlay(&self, overlay: &mut WalOverlay) {
+        let Some(pending) = self.records.get(overlay.indexed_up_to..) else {
+            return;
+        };
+        for record in pending {
+            match *record {
+                WalRecord::Write {
+                    file_id,
+                    offset,
+                    start_bytes,
+                    len_bytes,
+                } => {
+                    insert_disjoint(
+                        &mut overlay.map_writes,
+                        file_id,
+                        offset,
+                        len_bytes,
+                        OverlaySource::Arena {
+                            offset: start_bytes,
+                            len: len_bytes,
+                        },
+                    );
                 }
-                WalRecord::Zero { file_id, offset, end } => {
-                    payload.push(1);
-                    payload.push(*file_id as u8);
-                    payload.extend_from_slice(&offset.to_le_bytes());
-                    payload.extend_from_slice(&end.to_le_bytes());
+                WalRecord::Zero {
+                    file_id,
+                    offset,
+                    end,
+                } if end > offset => {
+                    insert_disjoint(
+                        &mut overlay.map_writes,
+                        file_id,
+                        offset,
+                        end - offset,
+                        OverlaySource::Zero,
+                    );
                 }
-                WalRecord::IncreaseFileSize { file_id, size } => {
-                    payload.push(3);
-                    payload.push(*file_id as u8);
-                    payload.extend_from_slice(&size.to_le_bytes());
+                WalRecord::Zero { .. } | WalRecord::IncreaseFileSize { .. } => {}
+            }
+        }
+        overlay.indexed_up_to = self.records.len();
+    }
+
+    /// Returns `true` if `file_id` has pending writes or zeroes recorded in this transaction.
+    pub(crate) const fn has_writes(&self, file_id: FileId) -> bool {
+        (self.dirty_files_mask & file_id.bit_mask()) != 0
+    }
+
+    /// Merges uncommitted overlay writes/zeroes for `file_id` directly over `dst` in place.
+    pub(crate) fn apply_overlay(&self, file_id: FileId, offset: u64, dst: &mut [u8]) {
+        let len = dst.len();
+        if len == 0 || !self.has_writes(file_id) {
+            return;
+        }
+
+        let mut overlay = self.overlay.borrow_mut();
+        self.sync_overlay(&mut overlay);
+
+        let read_end = offset.saturating_add(len as u64);
+        let max_start = read_end.saturating_sub(1);
+        let range = (Bound::Included((file_id, 0)), Bound::Included((file_id, max_start)));
+        let mut iter = overlay.map_writes.range(range);
+
+        while let Some((&(_, start_offset), meta)) = iter.next_back() {
+            if meta.end <= offset {
+                break;
+            }
+
+            let overlap_start = start_offset.max(offset);
+            let overlap_end = meta.end.min(read_end);
+            if overlap_start >= overlap_end {
+                continue;
+            }
+
+            let dst_start = (overlap_start - offset) as usize;
+            let dst_end = (overlap_end - offset) as usize;
+            let Some(dst_slice) = dst.get_mut(dst_start..dst_end) else {
+                continue;
+            };
+
+            match meta.source {
+                OverlaySource::Zero => dst_slice.fill(0),
+                OverlaySource::Arena {
+                    offset: arena_off,
+                    len: arena_len,
+                } => {
+                    let delta_start = overlap_start - start_offset;
+                    let delta_end = meta.end - overlap_end;
+                    let arena_start = (arena_off + delta_start) as usize;
+                    let arena_end = (arena_off + arena_len - delta_end) as usize;
+                    if let Some(src_slice) = self.arena_buf.get(arena_start..arena_end) {
+                        dst_slice.copy_from_slice(src_slice);
+                    }
                 }
             }
         }
-        let payload_len = payload.len() as u32;
-        buf.extend_from_slice(&payload_len.to_le_bytes());
-        let checksum = Self::calculate_checksum(&payload);
-        buf.extend_from_slice(&checksum.to_le_bytes());
-        buf.extend_from_slice(&payload);
+    }
+
+    /// Reads bytes in `[offset, offset + dst.len())` by starting from `commited`
+    /// and overlaying any uncommitted writes or zeroings recorded in this transaction.
+    ///
+    /// On length mismatch, writes a `0xdeadbeefdeadbeef` poison prefix to `dst` and
+    /// returns [`WalError::DifferentLengths`].
+    ///
+    /// # Errors
+    /// Returns [`WalError::DifferentLengths`] if `commited.len() != dst.len()`.
+    pub fn read_bytes(
+        &self,
+        file_id: FileId,
+        commited: &[u8],
+        offset: u64,
+        dst: &mut [u8],
+    ) -> Result<(), WalError> {
+        let len = commited.len();
+        if len != dst.len() {
+            poison_dst(dst);
+            return Err(WalError::DifferentLengths);
+        }
+
+        dst.copy_from_slice(commited);
+        self.apply_overlay(file_id, offset, dst);
+        Ok(())
+    }
+
+    /// Serializes the transaction into a single contiguous byte buffer protected
+    /// by a Castagnoli CRC32C checksum covering both the arena bytes and record payload.
+    #[must_use]
+    pub fn serialize(&self) -> Vec<u8> {
+        let records_bytes_len: usize = self.records.iter().map(WalRecord::serialized_len).sum();
+        let payload_len = 4usize + records_bytes_len;
+        let total_len = 4 + 8 + self.arena_buf.len() + 4 + 4 + payload_len;
+
+        let mut buf = Vec::with_capacity(total_len);
+        buf.extend_from_slice(b"WALT");
+
+        let arena_len_bytes = (self.arena_buf.len() as u64).to_le_bytes();
+        buf.extend_from_slice(&arena_len_bytes);
+        buf.extend_from_slice(&self.arena_buf);
+
+        let payload_len_u32 = u32::try_from(payload_len)
+            .expect("WAL transaction payload exceeds u32::MAX bytes");
+        let records_len_u32 = u32::try_from(self.records.len())
+            .expect("WAL transaction record count exceeds u32::MAX");
+        let payload_len_bytes = payload_len_u32.to_le_bytes();
+        buf.extend_from_slice(&payload_len_bytes);
+
+        let checksum_pos = buf.len();
+        buf.extend_from_slice(&[0u8; 4]);
+
+        let payload_start = buf.len();
+        buf.extend_from_slice(&records_len_u32.to_le_bytes());
+        for record in &self.records {
+            match record {
+                WalRecord::Write {
+                    file_id,
+                    offset,
+                    start_bytes,
+                    len_bytes,
+                } => {
+                    buf.push(0);
+                    buf.push(*file_id as u8);
+                    buf.extend_from_slice(&offset.to_le_bytes());
+                    buf.extend_from_slice(&start_bytes.to_le_bytes());
+                    buf.extend_from_slice(&len_bytes.to_le_bytes());
+                }
+                WalRecord::Zero {
+                    file_id,
+                    offset,
+                    end,
+                } => {
+                    buf.push(1);
+                    buf.push(*file_id as u8);
+                    buf.extend_from_slice(&offset.to_le_bytes());
+                    buf.extend_from_slice(&end.to_le_bytes());
+                }
+                WalRecord::IncreaseFileSize { file_id, size } => {
+                    buf.push(3);
+                    buf.push(*file_id as u8);
+                    buf.extend_from_slice(&size.to_le_bytes());
+                }
+            }
+        }
+
+        let mut crc = crc32c_update(0, &arena_len_bytes);
+        crc = crc32c_update(crc, &self.arena_buf);
+        crc = crc32c_update(crc, &payload_len_bytes);
+        if let Some(payload_slice) = buf.get(payload_start..) {
+            crc = crc32c_update(crc, payload_slice);
+        }
+
+        if let Some(checksum_slot) = buf.get_mut(checksum_pos..checksum_pos + 4) {
+            checksum_slot.copy_from_slice(&crc.to_le_bytes());
+        }
         buf
     }
 
-    /// Deserializes every valid transaction from `file`, stopping at
-    /// the first corrupted or incomplete record.
+    /// Deserializes every valid transaction from `file`, stopping cleanly at the
+    /// first corrupted, truncated, or unverified record.
     ///
-    /// This is used during crash recovery: any partially-written
-    /// transaction at the tail of the file is silently discarded
-    /// because its checksum will not match.
-    pub fn deserialize_all(file: &mut File) -> Result<Vec<WalTransaction>, DbError> {
+    /// Protects against corrupt lengths exceeding the remaining file size and
+    /// verifies the CRC32C across both arena bytes and serialized records.
+    ///
+    /// # Errors
+    /// Returns [`DbError::Io`] if seeking or querying file metadata fails.
+    pub fn deserialize_all(file: &mut File) -> Result<Vec<Self>, DbError> {
+        Self::deserialize_all_checked(file).map(|(txns, _)| txns)
+    }
+
+    pub(crate) fn deserialize_all_checked(file: &mut File) -> Result<(Vec<Self>, bool), DbError> {
         file.rewind()?;
+        let file_len = file.metadata()?.len();
+        let mut pos = 0u64;
+        let mut valid_end_pos = 0u64;
         let mut transactions = Vec::new();
+
         loop {
-            let mut magic = [0u8; 4];
-            if file.read_exact(&mut magic).is_err() { break; }
-            if &magic != b"WALT" { break; }
-            let mut arena_len_buf = [0u8; 8];
-            if file.read_exact(&mut arena_len_buf).is_err() { break; }
-            let arena_len = u64::from_le_bytes(arena_len_buf);
-            let mut arena_buf = vec![0u8; arena_len as usize];
-            if file.read_exact(&mut arena_buf).is_err() { break; }
-            let mut len_buf = [0u8; 4];
-            if file.read_exact(&mut len_buf).is_err() { break; }
-            let payload_len = u32::from_le_bytes(len_buf);
-
-            let mut checksum_buf = [0u8; 4];
-            if file.read_exact(&mut checksum_buf).is_err() { break; }
-            let expected_checksum = u32::from_le_bytes(checksum_buf);
-            let mut payload = vec![0u8; payload_len as usize];
-            if file.read_exact(&mut payload).is_err() { break; }
-            if Self::calculate_checksum(&payload) != expected_checksum { break; }
-
-            let mut cursor = 0;
-            if cursor + 4 > payload.len() { break; }
-            let mut num_records_buf = [0u8; 4];
-            num_records_buf.copy_from_slice(&payload[cursor..cursor+4]);
-            cursor += 4;
-            let num_records = u32::from_le_bytes(num_records_buf);
-            
-            let mut records = Vec::new();
-            let mut valid = true;
-            for _ in 0..num_records {
-                if cursor + 2 > payload.len() { valid = false; break; }
-                let rec_type = payload[cursor];
-                cursor += 1;
-                let file_id_val = payload[cursor];
-                cursor += 1;
-                let file_id = match FileId::from_u8(file_id_val) {
-                    Some(id) => id,
-                    None => { valid = false; break; }
-                };
-
-                match rec_type {
-                    0 => {
-                        if cursor + 16 > payload.len() { valid = false; break; }
-                        let mut off_buf = [0u8; 8];
-                        off_buf.copy_from_slice(payload.get(cursor..cursor+8).expect("Logic Error payload"));
-                        cursor += 8;
-                        let offset = u64::from_le_bytes(off_buf);
-                        let mut start_bytes_buf = [0u8; 8];
-                        start_bytes_buf.copy_from_slice(payload.get(cursor..cursor+8).expect("Logic Error payload"));
-                        let start_bytes = u64::from_le_bytes(start_bytes_buf);
-                        cursor += 8;
-                        let mut len_bytes_buf = [0u8; 8];
-                        len_bytes_buf.copy_from_slice(payload.get(cursor .. cursor+8).expect("Logic Error payload"));
-                        cursor += 8;
-                        let len_bytes = u64::from_le_bytes(len_bytes_buf);
-
-                        records.push(WalRecord::Write { file_id, offset, start_bytes, len_bytes});
-                    }
-                    1 => {
-                        if cursor + 16 > payload.len() { valid = false; break; }
-                        let mut off_buf = [0u8; 8];
-                        off_buf.copy_from_slice(payload.get(cursor..cursor+8).expect("Logic Error Payload"));
-                        cursor += 8;
-                        let offset = u64::from_le_bytes(off_buf);
-                        let mut end_buf = [0u8; 8];
-                        end_buf.copy_from_slice(payload.get(cursor..cursor+8).expect("Logic Error payload"));
-                        cursor += 8;
-                        let end = u64::from_le_bytes(end_buf);
-                        records.push(WalRecord::Zero { file_id, offset, end });
-                    }
-                    3 => {
-                        if cursor + 8 > payload.len() { valid = false; break; }
-                        let mut buf8 = [0u8; 8];
-                        buf8.copy_from_slice(payload.get(cursor..cursor + 8).expect("Logic error payload"));
-                        cursor += 8;
-                        let size = u64::from_le_bytes(buf8);
-                        records.push(WalRecord::IncreaseFileSize { file_id, size });
-                    }
-                    _ => { valid = false; break; }
-                }
-            }
-            if valid {
-                transactions.push(Self { records, arena_buf, map_writes: BTreeMap::new() });
-            } else {
+            if file_len.saturating_sub(pos) < 12 {
                 break;
             }
+            let mut magic = [0u8; 4];
+            if file.read_exact(&mut magic).is_err() || &magic != b"WALT" {
+                break;
+            }
+            pos += 4;
+
+            let mut arena_len_buf = [0u8; 8];
+            if file.read_exact(&mut arena_len_buf).is_err() {
+                break;
+            }
+            pos += 8;
+
+            let arena_len = u64::from_le_bytes(arena_len_buf);
+            if arena_len > file_len.saturating_sub(pos) {
+                break;
+            }
+            let Ok(arena_len_usize) = offset_to_usize(arena_len) else {
+                break;
+            };
+            let mut arena_buf = vec![0u8; arena_len_usize];
+            if file.read_exact(&mut arena_buf).is_err() {
+                break;
+            }
+            pos += arena_len;
+
+            if file_len.saturating_sub(pos) < 8 {
+                break;
+            }
+            let mut len_buf = [0u8; 4];
+            if file.read_exact(&mut len_buf).is_err() {
+                break;
+            }
+            let payload_len = u32::from_le_bytes(len_buf);
+            pos += 4;
+
+            let mut checksum_buf = [0u8; 4];
+            if file.read_exact(&mut checksum_buf).is_err() {
+                break;
+            }
+            let expected_checksum = u32::from_le_bytes(checksum_buf);
+            pos += 4;
+
+            if u64::from(payload_len) > file_len.saturating_sub(pos) {
+                break;
+            }
+            let mut payload = vec![0u8; payload_len as usize];
+            if file.read_exact(&mut payload).is_err() {
+                break;
+            }
+            pos += u64::from(payload_len);
+
+            let mut crc = crc32c_update(0, &arena_len_buf);
+            crc = crc32c_update(crc, &arena_buf);
+            crc = crc32c_update(crc, &len_buf);
+            crc = crc32c_update(crc, &payload);
+            if crc != expected_checksum {
+                break;
+            }
+
+            let Some(records) = decode_records(&payload, arena_len) else {
+                break;
+            };
+            valid_end_pos = pos;
+            transactions.push(Self::from_deserialized(records, arena_buf));
         }
-        Ok(transactions)
+
+        let stopped_early = valid_end_pos != file_len;
+        Ok((transactions, stopped_early))
     }
 }
 
-struct DBFiles<'a>{
+fn read_u32_at(buf: &[u8], cursor: &mut usize) -> Option<u32> {
+    let end = cursor.checked_add(4)?;
+    let slice = buf.get(*cursor..end)?;
+    let arr: [u8; 4] = slice.try_into().ok()?;
+    *cursor = end;
+    Some(u32::from_le_bytes(arr))
+}
+
+fn read_u64_at(buf: &[u8], cursor: &mut usize) -> Option<u64> {
+    let end = cursor.checked_add(8)?;
+    let slice = buf.get(*cursor..end)?;
+    let arr: [u8; 8] = slice.try_into().ok()?;
+    *cursor = end;
+    Some(u64::from_le_bytes(arr))
+}
+
+fn decode_records(payload: &[u8], arena_len: u64) -> Option<Vec<WalRecord>> {
+    let mut cursor = 0usize;
+    let num_records = read_u32_at(payload, &mut cursor)?;
+
+    // Each record is at least 10 bytes on disk; guard against bogus huge counts.
+    if (num_records as usize) > payload.len().saturating_sub(cursor) / 10 {
+        return None;
+    }
+
+    let mut records = Vec::with_capacity(num_records as usize);
+    for _ in 0..num_records {
+        let rec_type = *payload.get(cursor)?;
+        let file_id_val = *payload.get(cursor + 1)?;
+        cursor += 2;
+        let file_id = FileId::from_u8(file_id_val)?;
+
+        match rec_type {
+            0 => {
+                let offset = read_u64_at(payload, &mut cursor)?;
+                let start_bytes = read_u64_at(payload, &mut cursor)?;
+                let len_bytes = read_u64_at(payload, &mut cursor)?;
+                if start_bytes.checked_add(len_bytes)? > arena_len {
+                    return None;
+                }
+                records.push(WalRecord::Write {
+                    file_id,
+                    offset,
+                    start_bytes,
+                    len_bytes,
+                });
+            }
+            1 => {
+                let offset = read_u64_at(payload, &mut cursor)?;
+                let end = read_u64_at(payload, &mut cursor)?;
+                records.push(WalRecord::Zero {
+                    file_id,
+                    offset,
+                    end,
+                });
+            }
+            3 => {
+                let size = read_u64_at(payload, &mut cursor)?;
+                records.push(WalRecord::IncreaseFileSize { file_id, size });
+            }
+            _ => return None,
+        }
+    }
+
+    if cursor != payload.len() {
+        return None;
+    }
+    Some(records)
+}
+
+struct DBFiles<'a> {
     node: &'a mut FileManager,
     structure: &'a mut FileManager,
     reverse: &'a mut FileManager,
@@ -407,124 +720,118 @@ struct DBFiles<'a>{
     node_value: &'a mut FileManager,
 }
 
-impl<'a> DBFiles<'a>{
-    pub fn new(file_node: &'a mut FileManager, file_structure: &'a mut FileManager, file_reverse: &'a mut FileManager, file_data: &'a mut FileManager, file_node_id: &'a mut FileManager, file_node_value: &'a mut FileManager) -> Self{
-        Self{node: file_node,
-        structure: file_structure,
-        reverse: file_reverse,
-        data: file_data,
-        node_id: file_node_id,
-        node_value: file_node_value}
+impl<'a> DBFiles<'a> {
+    const fn new(
+        node: &'a mut FileManager,
+        structure: &'a mut FileManager,
+        reverse: &'a mut FileManager,
+        data: &'a mut FileManager,
+        node_id: &'a mut FileManager,
+        node_value: &'a mut FileManager,
+    ) -> Self {
+        Self {
+            node,
+            structure,
+            reverse,
+            data,
+            node_id,
+            node_value,
+        }
+    }
+
+    fn get_mut(&mut self, file_id: FileId) -> &mut FileManager {
+        match file_id {
+            FileId::Node => self.node,
+            FileId::Structure => self.structure,
+            FileId::Reverse => self.reverse,
+            FileId::Data => self.data,
+            FileId::NodeId => self.node_id,
+            FileId::NodeValue => self.node_value,
+        }
     }
 }
 
-fn replay_file(path: &PathBuf, files: &mut DBFiles) -> Result<(), DbError> {
-    if path.exists() {
-        let mut file = OpenOptions::new().read(true).open(path)?;
-        let transactions = WalTransaction::deserialize_all(&mut file)?;
-        for tx in transactions {
-            for record in tx.records {
-                let fm = match record.file_id() {
-                    FileId::Node => &mut files.node,
-                    FileId::Structure => &mut files.structure,
-                    FileId::Reverse => &mut files.reverse,
-                    FileId::Data => &mut files.data,
-                    FileId::NodeId => &mut files.node_id,
-                    FileId::NodeValue => &mut files.node_value,
-                };
-                match record {
-                    WalRecord::Write { offset, start_bytes, len_bytes, .. } => {
-                        let arena_start = start_bytes as usize;
-                        let arena_end = arena_start + len_bytes as usize;
-                        let Some(bytes) = tx.arena_buf.get(arena_start .. arena_end) else { continue;};
-
-                        fm.writing_bytes_to_mmap(offset, offset + bytes.len() as u64, bytes)?;
-                    }
-                    WalRecord::Zero { offset, end, .. } => {
+fn replay_file(path: &Path, files: &mut DBFiles<'_>) -> Result<bool, DbError> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut file = OpenOptions::new().read(true).open(path)?;
+    let (transactions, stopped_early) = WalTransaction::deserialize_all_checked(&mut file)?;
+    for tx in transactions {
+        for record in tx.records {
+            let fm = files.get_mut(record.file_id());
+            match record {
+                WalRecord::Write {
+                    offset,
+                    start_bytes,
+                    len_bytes,
+                    ..
+                } => {
+                    let arena_start = offset_to_usize(start_bytes)?;
+                    let arena_len = offset_to_usize(len_bytes)?;
+                    let Some(arena_end) = arena_start.checked_add(arena_len) else {
+                        continue;
+                    };
+                    let Some(bytes) = tx.arena_buf.get(arena_start..arena_end) else {
+                        continue;
+                    };
+                    fm.ensure_capacity(offset.saturating_add(len_bytes))?;
+                    fm.writing_bytes_to_mmap(offset, offset + len_bytes, bytes)?;
+                }
+                WalRecord::Zero { offset, end, .. } => {
+                    if end > offset {
+                        fm.ensure_capacity(end)?;
                         fm.zeroing_mmap(offset, end)?;
                     }
-                    WalRecord::IncreaseFileSize { size, .. } => {
-                        let Ok(len) = fm.file_len() else { continue;};
-                        if len < size {
-                            fm.increase_file_size()?;
-                        }
-                    }
+                }
+                WalRecord::IncreaseFileSize { size, .. } => {
+                    fm.ensure_capacity(size)?;
                 }
             }
         }
     }
-    Ok(())
+    Ok(stopped_early)
 }
 
 /// Message sent from [`WalManager::commit`] to the background thread.
-///
-/// Also used directly in tests to exercise concurrent multi-producer scenarios.
 pub struct WalRequest {
     /// Pre-serialized transaction bytes ready to be appended to the WAL file.
     pub payload: Vec<u8>,
     /// One-shot channel the background thread uses to signal completion.
-    /// The `bool` is `true` when the WAL file was rotated after this write,
-    /// meaning the caller should flush all graph data files.
     pub response_tx: std::sync::mpsc::Sender<std::io::Result<bool>>,
 }
 
-/// Manages the write-ahead log with a background writer thread.
-///
-/// # Architecture
-///
-/// ```text
-///  caller thread                background thread
-///  ─────────────                ─────────────────
-///  commit(tx)                         │
-///    ├─ serialize ──► request_tx ──►   │
-///    │                                ├─ write_all + sync_all
-///    │                                ├─ rotate if full
-///    │◄── response_rx ◄──────────────┘
-///    └─ return Ok(rotated)
-/// ```
-///
-/// The background thread batches multiple requests that arrive while it
-/// is busy writing, so only one `sync_all` is issued per batch.
-///
-/// ## Rotation
-///
-/// When `wal.bin` exceeds `max_file_size` after a batch write:
-/// 1. The current `wal.bin` is `sync_all`'d (data durable).
-/// 2. `old_wal.bin` is deleted (its data was already flushed to graph
-///    files by the caller during the *previous* rotation).
-/// 3. `wal.bin` is renamed to `old_wal.bin`.
-/// 4. A fresh `wal.bin` is created.
-/// 5. `rotated = true` is returned to the **first** caller in the
-///    batch so it flushes the four graph data files.
-///
-/// Subsequent callers in the same batch receive `rotated = false`
-/// because a single flush is sufficient.
+/// Manages the write-ahead log with a batched background writer thread.
 #[derive(Debug, Clone)]
 pub struct WalManager {
     dir: PathBuf,
     /// The sender half of the channel to the background thread.
-    /// Exposed as `pub` so tests can clone it for multi-producer scenarios.
     pub request_tx: Option<std::sync::mpsc::Sender<WalRequest>>,
+    checkpoint_needed: Arc<AtomicBool>,
 }
-
 
 impl WalManager {
     /// Creates a new [`WalManager`] rooted at `dir`.
     ///
-    /// The directory is created if it does not exist. No background
-    /// thread is started until [`start`](Self::start) is called.
+    /// # Errors
+    /// Returns [`std::io::Error`] if creating `dir` fails.
     pub fn new(dir: PathBuf) -> Result<Self, std::io::Error> {
         std::fs::create_dir_all(&dir)?;
-        Ok(Self { dir, request_tx: None })
+        Ok(Self {
+            dir,
+            request_tx: None,
+            checkpoint_needed: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    /// Returns `true` if a WAL rotation occurred since the last checkpoint flush,
+    /// clearing the sticky flag atomically.
+    #[must_use]
+    pub fn take_checkpoint_needed(&self) -> bool {
+        self.checkpoint_needed.swap(false, Ordering::AcqRel)
     }
 
     /// Spawns the background writer thread.
-    ///
-    /// The thread will rotate the WAL file when it exceeds
-    /// `max_file_size` bytes and signal the caller to flush.
-    ///
-    /// # Panics
-    /// Panics if the initial `wal.bin` file cannot be opened.
     ///
     /// # Errors
     /// Returns [`std::io::Error`] if spawning the thread fails.
@@ -540,19 +847,18 @@ impl WalManager {
         Ok(())
     }
 
-    /// Sends a serialized transaction to the background thread and
-    /// blocks until the data is durable on disk.
+    /// Sends a serialized transaction to the background thread and blocks until durable.
     ///
     /// # Errors
-    /// Returns [`std::io::Error`] on failure:
-    /// - [`std::io::ErrorKind::NotConnected`] if [`start`](Self::start) was never called.
-    /// - [`std::io::ErrorKind::BrokenPipe`] if the background thread has panicked or been dropped.
-    /// - Any I/O error propagated from the background thread's `write_all` or `sync_all`.
+    /// Returns [`std::io::Error`] on channel disconnect or I/O failure.
     pub fn commit(&self, tx: &WalTransaction) -> Result<bool, std::io::Error> {
         let bytes = tx.serialize();
 
         let tx_sender = self.request_tx.as_ref().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::NotConnected, "WalManager thread not started")
+            std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "WalManager thread not started",
+            )
         })?;
 
         let (response_tx, response_rx) = std::sync::mpsc::channel();
@@ -562,22 +868,26 @@ impl WalManager {
         };
 
         if tx_sender.send(req).is_err() {
-            return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "WAL thread died"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "WAL thread died",
+            ));
         }
 
-        response_rx.recv().unwrap_or_else(|_| {
-            Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "WAL thread died before responding"))
-        })
+        let res = response_rx.recv().unwrap_or_else(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "WAL thread died before responding",
+            ))
+        });
+        if matches!(res, Ok(true)) {
+            self.checkpoint_needed.store(true, Ordering::Release);
+        }
+        res
     }
 
-    /// Replays all WAL transactions on startup to recover from a crash.
-    ///
-    /// Reads `old_wal.bin` first (if it exists), then `wal.bin`,
-    /// applying every record to the appropriate [`FileManager`].
-    /// After replay the data files are flushed and both WAL files
-    /// are deleted so the database starts with a clean slate.
-    ///
-    /// This must be called **before** [`start`](Self::start).
+    /// Replays all WAL transactions on startup across all 6 backing files,
+    /// flushes all mappings, and deletes both WAL files.
     pub fn replay(
         &mut self,
         file_node: &mut FileManager,
@@ -590,14 +900,32 @@ impl WalManager {
         let old_wal_path = self.dir.join("old_wal.bin");
         let wal_path = self.dir.join("wal.bin");
 
-        let mut files = DBFiles::new(file_node, file_structure, file_reverse, file_data, file_node_id, file_node_value);
-        replay_file(&old_wal_path, &mut files)?;
-        replay_file(&wal_path, &mut files)?;
+        let mut files = DBFiles::new(
+            file_node,
+            file_structure,
+            file_reverse,
+            file_data,
+            file_node_id,
+            file_node_value,
+        );
+        let old_stopped_early = replay_file(&old_wal_path, &mut files)?;
+        if old_stopped_early
+            && wal_path.exists()
+            && std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0)
+        {
+            return Err(DbError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "old_wal.bin has corrupt/truncated tail while wal.bin is non-empty",
+            )));
+        }
+        let _wal_stopped_early = replay_file(&wal_path, &mut files)?;
 
         file_node.flush()?;
         file_structure.flush()?;
         file_reverse.flush()?;
         file_data.flush()?;
+        file_node_id.flush()?;
+        file_node_value.flush()?;
 
         if old_wal_path.exists() {
             std::fs::remove_file(&old_wal_path)?;
@@ -609,109 +937,84 @@ impl WalManager {
     }
 }
 
-/// The background writer loop.
-///
-/// Runs on a dedicated thread, receiving serialized WAL transactions
-/// via `request_rx`. Each iteration:
-///
-/// 1. **Block** on the first incoming request.
-/// 2. **Drain** any additional requests that arrived in the meantime
-///    to form a batch.
-/// 3. **Write** all payloads to `wal.bin`.
-/// 4. **`sync_all`** so the data is durable.
-/// 5. **Rotate** if the file exceeded `max_file_size`:
-///    - drop the file handle
-///    - delete `old_wal.bin` (safe — its data was flushed to the
-///      graph files by the caller after the *previous* rotation)
-///    - rename `wal.bin` → `old_wal.bin`
-///    - open a fresh `wal.bin`
-/// 6. **Respond** to every caller in the batch. Only the first caller
-///    receives `rotated = true` so exactly one flush happens.
-///
-/// The loop exits when all senders are dropped (channel disconnected).
-fn wal_background_thread(dir: &Path, max_file_size: u64, request_rx: &std::sync::mpsc::Receiver<WalRequest>) {
+fn wal_background_thread(
+    dir: &Path,
+    max_file_size: u64,
+    request_rx: &std::sync::mpsc::Receiver<WalRequest>,
+) {
     let wal_path = dir.join("wal.bin");
     let old_wal_path = dir.join("old_wal.bin");
 
-
-    let mut current_file: Option<File>;
-    let mut current_size: u64;
-
-    match open_new_file(&wal_path) {
-        Ok((f, size)) => {
-            current_file = Some(f);
-            current_size = size;
-        }
+    let (mut current_file, mut current_size) = match open_new_file(&wal_path) {
+        Ok((f, size)) => (Some(f), size),
         Err(e) => {
             panic!("WAL thread failed to open initial log file: {e}");
         }
-    }
+    };
+
+    let mut batch: Vec<WalRequest> = Vec::with_capacity(64);
+    let mut write_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
 
     loop {
-        let Ok(req) = request_rx.recv() else { break };
-
-        let mut batch = vec![req];
+        let Ok(first_req) = request_rx.recv() else {
+            break;
+        };
+        batch.clear();
+        batch.push(first_req);
         while let Ok(req) = request_rx.try_recv() {
             batch.push(req);
         }
 
-        let mut file_opt = current_file.take();
-        let mut io_error = None;
-        let mut rotated = false;
-
-        // ── Step 1: write the entire batch ──
+        write_buf.clear();
         for req in &batch {
-            if io_error.is_none()
-                && let Some(f) = file_opt.as_mut() {
-                    match f.write_all(&req.payload) {
-                        Ok(()) => {
-                            current_size += req.payload.len() as u64;
-                        }
-                        Err(e) => {
-                            io_error = Some(e);
-                        }
-                    }
-                }
+            write_buf.extend_from_slice(&req.payload);
         }
 
-        // ── Step 2: sync — data is durable after this ──
-        if io_error.is_none()
-            && let Some(f) = file_opt.as_mut()
-                && let Err(e) = f.sync_all() {
-                    io_error = Some(e);
-                }
+        let mut file_opt = current_file.take();
+        let mut io_error: Option<std::io::Error> = None;
+        let mut rotated = false;
+        let pre_write_pos = current_size;
 
-        // ── Step 3: rotate if WAL exceeded the size limit ──
-        if io_error.is_none() && current_size >= max_file_size {
-
-            match rotate_wal(&mut file_opt, &old_wal_path, &wal_path){
-                Ok(()) => {},
-                Err(e) => io_error = Some(e),
+        if let Some(f) = file_opt.as_mut() {
+            if let Err(e) = f.write_all(&write_buf).and_then(|()| f.sync_all()) {
+                let _ = f.set_len(pre_write_pos);
+                current_size = pre_write_pos;
+                io_error = Some(e);
+            } else {
+                current_size += write_buf.len() as u64;
             }
-            if io_error.is_none() {
-                match open_new_file(&wal_path) {
+        } else {
+            io_error = Some(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "WAL file handle unavailable",
+            ));
+        }
+
+        if io_error.is_none() && current_size >= max_file_size {
+            match rotate_wal(&mut file_opt, &old_wal_path, &wal_path) {
+                Ok(()) => match open_new_file(&wal_path) {
                     Ok((new_file, size)) => {
                         file_opt = Some(new_file);
                         current_size = size;
                         rotated = true;
                     }
-                    Err(e) => {
-                        io_error = Some(e);
-                    }
-                }
+                    Err(e) => io_error = Some(e),
+                },
+                Err(e) => io_error = Some(e),
             }
         }
 
         current_file = file_opt;
 
-        // ── Step 4: respond to every caller ──
         if let Some(e) = io_error {
-            for req in batch {
-                let _ = req.response_tx.send(Err(std::io::Error::new(e.kind(), e.to_string())));
+            for req in &batch {
+                let _ = req
+                    .response_tx
+                    .send(Err(std::io::Error::new(e.kind(), e.to_string())));
             }
         } else {
             let mut first = true;
-            for req in batch {
+            for req in &batch {
                 let _ = req.response_tx.send(Ok(first && rotated));
                 first = false;
             }
@@ -719,24 +1022,21 @@ fn wal_background_thread(dir: &Path, max_file_size: u64, request_rx: &std::sync:
     }
 }
 
-fn rotate_wal(file_opt: &mut Option<File>, old_wal_path: &PathBuf, wal_path: &PathBuf) -> Result<(), std::io::Error>{
-    
-    // Drop the file handle before renaming
+fn rotate_wal(
+    file_opt: &mut Option<File>,
+    old_wal_path: &Path,
+    wal_path: &Path,
+) -> Result<(), std::io::Error> {
     drop(file_opt.take());
 
-    (|| -> std::io::Result<()> {
-        if old_wal_path.exists() {
-            std::fs::remove_file(old_wal_path)?;
-        }
-        std::fs::rename(wal_path, old_wal_path)?;
-        Ok(())
-    })()?;
-    
+    if old_wal_path.exists() {
+        std::fs::remove_file(old_wal_path)?;
+    }
+    std::fs::rename(wal_path, old_wal_path)?;
     Ok(())
 }
 
-
-fn open_new_file(wal_path: &PathBuf) -> std::io::Result<(File, u64)> {
+fn open_new_file(wal_path: &Path) -> std::io::Result<(File, u64)> {
     let file = OpenOptions::new()
         .create(true)
         .append(true)
